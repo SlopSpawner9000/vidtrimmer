@@ -4,7 +4,7 @@ use crate::probe::{self, MediaInfo};
 use crate::sections::Sections;
 use crate::settings::{CutMode, PRESETS, Settings};
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::Arc;
@@ -198,7 +198,7 @@ impl App {
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     let mut msg = format!("saved → {}  ({})", path.display(), human_size(size));
                     if self.settings.copy_to_clipboard {
-                        match copy_file_to_clipboard(&path) {
+                        match crate::sys::copy_file_to_clipboard(&path) {
                             Ok(()) => msg.push_str("  · copied to clipboard"),
                             Err(e) => msg.push_str(&format!("  · clipboard failed: {e}")),
                         }
@@ -797,29 +797,4 @@ fn human_size(b: u64) -> String {
     } else {
         format!("{:.0} KB", b / 1024.0)
     }
-}
-
-/// Put the file on the clipboard as a file (text/uri-list) so it can be pasted into chat apps.
-fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
-    let abs = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let mut uri = String::from("file://");
-    for b in abs.to_string_lossy().bytes() {
-        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
-            uri.push(b as char);
-        } else {
-            uri.push_str(&format!("%{b:02X}"));
-        }
-    }
-    let mut child = std::process::Command::new("wl-copy")
-        .args(["--type", "text/uri-list"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("wl-copy: {e}"))?;
-    use std::io::Write;
-    child.stdin.take().unwrap().write_all(format!("{uri}\r\n").as_bytes()).map_err(|e| e.to_string())?;
-    // wl-copy forks into the background to serve the clipboard; reap the parent
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
 }

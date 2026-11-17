@@ -30,17 +30,24 @@ for dep in mpv ffmpeg ffprobe; do
     command -v "$dep" >/dev/null || echo "warning: '$dep' not found; vidtrimmer needs libmpv, ffmpeg and ffprobe" >&2
 done
 
-# refresh the embedded window icon from the SVG when the tools are around
-if command -v rsvg-convert >/dev/null && command -v magick >/dev/null; then
-    rsvg-convert -w 64 -h 64 assets/vidtrimmer.svg | magick png:- -depth 8 rgba:assets/icon-64.rgba
+if [[ -f Cargo.toml ]]; then
+    # source checkout: (re)build
+    # refresh the embedded window icon from the SVG when the tools are around
+    if command -v rsvg-convert >/dev/null && command -v magick >/dev/null; then
+        rsvg-convert -w 64 -h 64 assets/vidtrimmer.svg | magick png:- -depth 8 rgba:assets/icon-64.rgba
+    fi
+    # SKIP_BUILD=1 reuses an existing release build (e.g. when installing system-wide with sudo)
+    if [[ "${SKIP_BUILD:-}" != 1 || ! -x target/release/vidtrimmer ]]; then
+        cargo build --release
+    fi
+    SRC_BIN=target/release/vidtrimmer
+else
+    # unpacked release tarball: prebuilt binary next to this script
+    SRC_BIN=./vidtrimmer
 fi
+[[ -x "$SRC_BIN" ]] || { echo "error: $SRC_BIN not found" >&2; exit 1; }
 
-# SKIP_BUILD=1 reuses an existing release build (e.g. when installing system-wide with sudo)
-if [[ "${SKIP_BUILD:-}" != 1 || ! -x target/release/vidtrimmer ]]; then
-    cargo build --release
-fi
-
-install -Dm755 target/release/vidtrimmer "$BIN"
+install -Dm755 "$SRC_BIN" "$BIN"
 
 install -Dm644 assets/vidtrimmer.svg "$ICONS/scalable/apps/vidtrimmer.svg"
 if command -v rsvg-convert >/dev/null; then

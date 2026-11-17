@@ -1,7 +1,7 @@
 //! Media inspection via ffprobe.
 
 use std::path::Path;
-use std::process::Command;
+use crate::sys;
 
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
@@ -45,7 +45,7 @@ impl MediaInfo {
 }
 
 fn ffprobe(args: &[&str], path: &Path) -> Result<String, String> {
-    let out = Command::new("ffprobe")
+    let out = sys::command("ffprobe")
         .args(["-v", "error"])
         .args(args)
         .arg(path)

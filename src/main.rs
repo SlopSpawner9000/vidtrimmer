@@ -1,9 +1,13 @@
+// no console window for the GUI on Windows (the CLI reattaches to the parent console)
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod export;
 mod player;
 mod probe;
 mod sections;
 mod settings;
+mod sys;
 
 use std::path::PathBuf;
 
@@ -16,7 +20,12 @@ usage:
                                         audio tracks numbered from 1)";
 
 fn main() {
+    sys::fix_path_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a.starts_with('-')) {
+        // --export / --help: print to the terminal we were started from
+        sys::attach_parent_console();
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return;

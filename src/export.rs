@@ -5,7 +5,8 @@ use crate::sections::Section;
 use crate::settings::{CutMode, Settings};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use crate::sys;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
@@ -108,7 +109,7 @@ pub fn effective_mode(mode: CutMode, info: &MediaInfo) -> CutMode {
 fn has_encoder(name: &str) -> bool {
     static ENCODERS: OnceLock<String> = OnceLock::new();
     let list = ENCODERS.get_or_init(|| {
-        Command::new("ffmpeg")
+        sys::command("ffmpeg")
             .args(["-hide_banner", "-encoders"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -143,7 +144,7 @@ fn part_len(path: &Path, nominal: f64, info: &MediaInfo) -> f64 {
         // no overshoot: the nominal length is exact (and right for variable frame rate sources)
         return nominal;
     }
-    Command::new("ffprobe")
+    sys::command("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
         .arg(path)
         .output()
@@ -179,7 +180,7 @@ impl Runner<'_> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        let mut child = Command::new("ffmpeg")
+        let mut child = sys::command("ffmpeg")
             .args(["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"])
             .args(args)
             .stdout(Stdio::piped())
