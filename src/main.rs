@@ -41,7 +41,13 @@ fn main() {
             .with_app_id("vidtrimmer")
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([520.0, 360.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(std::sync::Arc::new(eframe::egui::IconData {
+                // 64x64 RGBA, rendered from assets/vidtrimmer.svg by install.sh's --icons step
+                rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            })),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

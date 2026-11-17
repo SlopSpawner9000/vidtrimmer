@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=vidtrimmer
+GenericName=Video Trimmer
+Comment=Mark sections of a video and export them joined into one file
+Exec=vidtrimmer %f
+Icon=vidtrimmer
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mp2t;video/x-flv;video/mpeg;video/ogg;video/x-m4v;
+Keywords=video;cut;trim;clip;join;
+StartupWMClass=vidtrimmer
