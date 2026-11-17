@@ -1,0 +1,132 @@
+mod app;
+mod export;
+mod player;
+mod probe;
+mod sections;
+mod settings;
+
+use std::path::PathBuf;
+
+const USAGE: &str = "\
+usage:
+  vidtrimmer [FILE]                     open the editor
+  vidtrimmer --export FILE --sections A-B[,C-D...] [--mode fast|smart|accurate]
+             [--audio all|none|1,2...] [--out PATH]
+                                        export without the GUI (times in seconds,
+                                        audio tracks numbered from 1)";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--export") {
+        std::process::exit(match cli_export(&args[1..]) {
+            Ok(p) => {
+                println!("{}", p.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}\n\n{USAGE}");
+                1
+            }
+        });
+    }
+    let file = args.into_iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("vidtrimmer")
+            .with_app_id("vidtrimmer")
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([520.0, 360.0])
+            .with_drag_and_drop(true),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native(
+        "vidtrimmer",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, file)))),
+    ) {
+        eprintln!("vidtrimmer: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn cli_export(args: &[String]) -> Result<PathBuf, String> {
+    let mut file = None;
+    let mut secs = None;
+    let mut mode = None;
+    let mut out = None;
+    let mut audio = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--sections" => secs = it.next().cloned(),
+            "--mode" => mode = it.next().cloned(),
+            "--out" => out = it.next().map(PathBuf::from),
+            "--audio" => audio = it.next().cloned(),
+            s if !s.starts_with("--") && file.is_none() => file = Some(PathBuf::from(s)),
+            s => return Err(format!("unknown argument {s}")),
+        }
+    }
+    let file = file.ok_or("missing FILE")?;
+    let mut settings = settings::Settings::load();
+    if let Some(m) = mode {
+        settings.cut_mode = match m.as_str() {
+            "fast" => settings::CutMode::Fast,
+            "smart" => settings::CutMode::Smart,
+            "accurate" => settings::CutMode::Accurate,
+            _ => return Err(format!("unknown mode {m}")),
+        };
+    }
+    let info = probe::probe(&file)?;
+    let mut list = sections::Sections::default();
+    for part in secs.ok_or("missing --sections")?.split(',') {
+        let (a, b) = part.split_once('-').ok_or_else(|| format!("bad section {part}"))?;
+        let a: f64 = a.trim().parse().map_err(|_| format!("bad time {a}"))?;
+        let b: f64 = b.trim().parse().map_err(|_| format!("bad time {b}"))?;
+        list.mark_in(a.clamp(0.0, info.duration));
+        if !list.mark_out(b.clamp(0.0, info.duration)) {
+            return Err(format!("section {part} is too short"));
+        }
+    }
+    let audio_tracks: Vec<usize> = match audio.as_deref() {
+        None | Some("all") => (0..info.audio.len()).collect(),
+        Some("none") => vec![],
+        Some(list) => list
+            .split(',')
+            .map(|n| match n.trim().parse::<usize>() {
+                Ok(n) if (1..=info.audio.len()).contains(&n) => Ok(n - 1),
+                _ => Err(format!("bad audio track {n:?} (file has {})", info.audio.len())),
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let output = out.unwrap_or_else(|| export::output_path(&file, &settings, settings.cut_mode, &info));
+    let job = export::Job {
+        input: file,
+        output,
+        sections: list.list().to_vec(),
+        mode: settings.cut_mode,
+        crf: settings.crf,
+        preset: settings.preset.clone(),
+        info,
+        keyframes: None,
+        audio_tracks,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::spawn(move || export::run(job, tx, cancel));
+    for msg in rx {
+        match msg {
+            export::Msg::Progress { frac, stage } => eprint!("\r{:>3.0}% {stage:<40}", frac * 100.0),
+            export::Msg::Done(res) => {
+                eprintln!();
+                return res;
+            }
+        }
+    }
+    Err("export thread stopped unexpectedly".into())
+}

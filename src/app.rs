@@ -1,0 +1,825 @@
+use crate::export::{self, Job, Msg};
+use crate::player::Player;
+use crate::probe::{self, MediaInfo};
+use crate::sections::Sections;
+use crate::settings::{CutMode, PRESETS, Settings};
+use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::Arc;
+
+const TIMELINE_H: f32 = 64.0;
+const EDGE_GRAB_PX: f32 = 6.0;
+
+const C_BG: Color32 = Color32::from_rgb(18, 18, 20);
+const C_TRACK: Color32 = Color32::from_rgb(34, 35, 40);
+const C_SECTION: Color32 = Color32::from_rgb(52, 120, 200);
+const C_SECTION_SEL: Color32 = Color32::from_rgb(90, 160, 240);
+const C_SNAP: Color32 = Color32::from_rgba_premultiplied(40, 70, 110, 140);
+const C_PENDING: Color32 = Color32::from_rgb(230, 190, 60);
+const C_PLAYHEAD: Color32 = Color32::from_rgb(235, 70, 70);
+const C_KEYFRAME: Color32 = Color32::from_rgb(90, 92, 100);
+const C_OK: Color32 = Color32::from_rgb(110, 200, 120);
+const C_ERR: Color32 = Color32::from_rgb(235, 100, 90);
+
+enum Loaded {
+    Info(u64, Result<MediaInfo, String>),
+    Keyframes(u64, Vec<f64>),
+}
+
+struct Exporting {
+    rx: Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
+    frac: f32,
+    stage: String,
+    output: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Scrub,
+    Edge { idx: usize, is_start: bool },
+}
+
+pub struct App {
+    settings: Settings,
+    player: Option<Player>,
+    player_err: Option<String>,
+    sections: Sections,
+    file: Option<PathBuf>,
+    info: Option<MediaInfo>,
+    keyframes: Option<Vec<f64>>,
+    load_gen: u64,
+    load_rx: Option<Receiver<Loaded>>,
+    exporting: Option<Exporting>,
+    status: String,
+    status_color: Color32,
+    show_settings: bool,
+    drag: Option<Drag>,
+    was_playing_before_scrub: bool,
+    /// Per source audio track: include in the export?
+    audio_keep: Vec<bool>,
+    /// Audio track currently played back (index among audio tracks).
+    audio_listen: Option<usize>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
+        style(&cc.egui_ctx);
+        let settings = Settings::load();
+        let (player, player_err) = match Player::new(cc, settings.hwdec, settings.volume) {
+            Ok(p) => (Some(p), None),
+            Err(e) => (None, Some(e)),
+        };
+        let mut app = Self {
+            settings,
+            player,
+            player_err,
+            sections: Sections::default(),
+            file: None,
+            info: None,
+            keyframes: None,
+            load_gen: 0,
+            load_rx: None,
+            exporting: None,
+            status: "Drop a video here, or press Ctrl+O".into(),
+            status_color: Color32::GRAY,
+            show_settings: false,
+            drag: None,
+            was_playing_before_scrub: false,
+            audio_keep: Vec::new(),
+            audio_listen: None,
+        };
+        if let Some(f) = file {
+            app.open(&cc.egui_ctx, f);
+        }
+        app
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, color: Color32) {
+        self.status = msg.into();
+        self.status_color = color;
+    }
+
+    fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.exporting.is_some() {
+            self.set_status("wait for the export to finish first", C_ERR);
+            return;
+        }
+        if !path.is_file() {
+            self.set_status(format!("not a file: {}", path.display()), C_ERR);
+            return;
+        }
+        // absolute, so output paths and the status line are unambiguous
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let Some(player) = self.player.as_mut() else { return };
+        if let Err(e) = player.load(&path) {
+            self.set_status(e, C_ERR);
+            return;
+        }
+        self.sections.clear_all();
+        self.info = None;
+        self.keyframes = None;
+        self.audio_keep.clear();
+        self.audio_listen = None;
+        self.load_gen += 1;
+        let generation = self.load_gen;
+        let (tx, rx) = channel();
+        self.load_rx = Some(rx);
+        let p = path.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let info = probe::probe(&p);
+            let start = info.as_ref().map(|i| i.start_time).unwrap_or(0.0);
+            let has_video = info.as_ref().map(|i| i.has_video()).unwrap_or(false);
+            let _ = tx.send(Loaded::Info(generation, info));
+            ctx2.request_repaint();
+            if has_video && let Ok(k) = probe::keyframes(&p, start) {
+                let _ = tx.send(Loaded::Keyframes(generation, k));
+                ctx2.request_repaint();
+            }
+        });
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("vidtrimmer — {name}")));
+        self.set_status(format!("opened {name}"), Color32::GRAY);
+        self.file = Some(path);
+    }
+
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Open video")
+            .add_filter("Video", &["mp4", "mkv", "mov", "webm", "avi", "ts", "m4v", "flv", "wmv", "mpg", "mpeg"])
+            .add_filter("All files", &["*"]);
+        if let Some(dir) = self.file.as_ref().and_then(|f| f.parent()) {
+            dlg = dlg.set_directory(dir);
+        }
+        if let Some(p) = dlg.pick_file() {
+            self.open(ctx, p);
+        }
+    }
+
+    fn poll_background(&mut self) {
+        if let Some(rx) = &self.load_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    Loaded::Info(g, res) if g == self.load_gen => match res {
+                        Ok(i) => {
+                            self.audio_keep = vec![true; i.audio.len()];
+                            self.audio_listen = (!i.audio.is_empty()).then_some(0);
+                            self.info = Some(i);
+                        }
+                        Err(e) => {
+                            self.status = e;
+                            self.status_color = C_ERR;
+                        }
+                    },
+                    Loaded::Keyframes(g, k) if g == self.load_gen => self.keyframes = Some(k),
+                    _ => {}
+                }
+            }
+        }
+        let mut finished = None;
+        if let Some(ex) = &mut self.exporting {
+            while let Ok(msg) = ex.rx.try_recv() {
+                match msg {
+                    Msg::Progress { frac, stage } => {
+                        ex.frac = frac;
+                        ex.stage = stage;
+                    }
+                    Msg::Done(res) => finished = Some(res),
+                }
+            }
+        }
+        if let Some(res) = finished {
+            self.exporting = None;
+            match res {
+                Ok(path) => {
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let mut msg = format!("saved → {}  ({})", path.display(), human_size(size));
+                    if self.settings.copy_to_clipboard {
+                        match copy_file_to_clipboard(&path) {
+                            Ok(()) => msg.push_str("  · copied to clipboard"),
+                            Err(e) => msg.push_str(&format!("  · clipboard failed: {e}")),
+                        }
+                    }
+                    self.set_status(msg, C_OK);
+                }
+                Err(e) if e == "cancelled" => self.set_status("export cancelled", Color32::GRAY),
+                Err(e) => self.set_status(e, C_ERR),
+            }
+        }
+    }
+
+    fn start_export(&mut self) {
+        if self.exporting.is_some() {
+            return;
+        }
+        let (Some(file), Some(info)) = (self.file.clone(), self.info.clone()) else {
+            self.set_status("open a video first", C_ERR);
+            return;
+        };
+        if self.sections.is_empty() {
+            self.set_status("mark at least one section first (I = in, O = out)", C_ERR);
+            return;
+        }
+        let output = export::output_path(&file, &self.settings, self.settings.cut_mode, &info);
+        let job = Job {
+            input: file,
+            output: output.clone(),
+            sections: self.sections.list().to_vec(),
+            mode: self.settings.cut_mode,
+            crf: self.settings.crf,
+            preset: self.settings.preset.clone(),
+            info,
+            keyframes: self.keyframes.clone(),
+            audio_tracks: self.audio_keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect(),
+        };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || export::run(job, tx, c2));
+        if let Some(p) = self.player.as_mut() {
+            p.pause();
+        }
+        self.exporting = Some(Exporting { rx, cancel, frac: 0.0, stage: "starting".into(), output });
+        self.set_status("exporting…", Color32::GRAY);
+    }
+
+    fn duration(&self) -> f64 {
+        self.player.as_ref().map(|p| p.duration).unwrap_or(0.0)
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (cmd, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
+        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+
+        if cmd && pressed(Key::O) {
+            self.open_dialog(ctx);
+            return;
+        }
+        if cmd && (pressed(Key::Y) || (shift && pressed(Key::Z))) {
+            if self.sections.redo() {
+                self.set_status("redo", Color32::GRAY);
+            }
+            return;
+        }
+        if cmd && pressed(Key::Z) {
+            if self.sections.undo() {
+                self.set_status("undo", Color32::GRAY);
+            }
+            return;
+        }
+        if cmd {
+            return;
+        }
+        if pressed(Key::Escape) {
+            if let Some(ex) = &self.exporting {
+                ex.cancel.store(true, Ordering::Relaxed);
+            } else if self.sections.pending_in.is_some() {
+                self.sections.checkpoint();
+                self.sections.pending_in = None;
+            } else {
+                self.sections.selected = None;
+            }
+        }
+        let Some(p) = self.player.as_mut() else { return };
+        if !p.loaded {
+            return;
+        }
+        let big = if shift { 5.0 } else { 1.0 };
+        if pressed(Key::Space) {
+            p.toggle_pause();
+        }
+        if pressed(Key::ArrowLeft) {
+            p.seek_relative(-big);
+        }
+        if pressed(Key::ArrowRight) {
+            p.seek_relative(big);
+        }
+        if pressed(Key::Comma) {
+            p.frame_step(false);
+        }
+        if pressed(Key::Period) {
+            p.frame_step(true);
+        }
+        if pressed(Key::Home) {
+            p.seek(0.0);
+        }
+        if pressed(Key::End) {
+            let d = p.duration;
+            p.seek(d);
+        }
+        let t = p.time;
+        if pressed(Key::I) {
+            self.sections.mark_in(t);
+            self.set_status(format!("in at {}", fmt_time(t)), Color32::GRAY);
+        }
+        if pressed(Key::O) {
+            if self.sections.mark_out(t) {
+                self.set_status(
+                    format!("{} section(s), {} total", self.sections.list().len(), fmt_time(self.sections.total_len())),
+                    Color32::GRAY,
+                );
+            } else {
+                self.set_status("section too short", C_ERR);
+            }
+        }
+        if (pressed(Key::Delete) || pressed(Key::Backspace))
+            && let Some(i) = self.sections.selected.or_else(|| self.sections.index_at(t)) {
+                self.sections.remove(i);
+                self.set_status("section removed", Color32::GRAY);
+            }
+        if pressed(Key::E) {
+            self.start_export();
+        }
+    }
+
+    fn timeline(&mut self, ui: &mut egui::Ui) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TIMELINE_H), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, C_BG);
+        let dur = self.duration();
+        if dur <= 0.0 {
+            return;
+        }
+        let track = Rect::from_min_max(Pos2::new(rect.left() + 4.0, rect.top() + 16.0), Pos2::new(rect.right() - 4.0, rect.bottom() - 6.0));
+        let x_of = |t: f64| track.left() + (t / dur) as f32 * track.width();
+        let t_of = |x: f32| (((x - track.left()) / track.width()) as f64 * dur).clamp(0.0, dur);
+        painter.rect_filled(track, 0.0, C_TRACK);
+
+        // time ruler
+        let steps = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0];
+        let step = steps.iter().copied().find(|s| (s / dur) as f32 * track.width() >= 70.0).unwrap_or(1800.0);
+        let mut t = 0.0;
+        while t <= dur {
+            let x = x_of(t);
+            painter.line_segment([Pos2::new(x, rect.top() + 11.0), Pos2::new(x, track.top())], Stroke::new(1.0, Color32::from_gray(90)));
+            painter.text(Pos2::new(x + 3.0, rect.top() + 1.0), egui::Align2::LEFT_TOP, fmt_ruler(t, step), egui::FontId::monospace(10.0), Color32::from_gray(140));
+            t += step;
+        }
+
+        // keyframe ticks
+        if let Some(kfs) = &self.keyframes
+            && (kfs.len() as f32) < track.width() / 3.0 {
+                for &k in kfs {
+                    let x = x_of(k);
+                    painter.line_segment([Pos2::new(x, track.bottom() - 5.0), Pos2::new(x, track.bottom())], Stroke::new(1.0, C_KEYFRAME));
+                }
+            }
+
+        // sections
+        let fast = self.settings.cut_mode == CutMode::Fast;
+        for (i, s) in self.sections.list().iter().enumerate() {
+            if fast && let Some(kfs) = &self.keyframes {
+                let snapped = probe::kf_at_or_before(kfs, s.start);
+                if snapped < s.start - 1e-3 {
+                    // fast mode will actually start here
+                    let r = Rect::from_min_max(Pos2::new(x_of(snapped), track.top() + 6.0), Pos2::new(x_of(s.start), track.bottom() - 6.0));
+                    painter.rect_filled(r, 0.0, C_SNAP);
+                }
+            }
+            let sel = self.sections.selected == Some(i);
+            let r = Rect::from_min_max(Pos2::new(x_of(s.start), track.top()), Pos2::new(x_of(s.end).max(x_of(s.start) + 2.0), track.bottom()));
+            painter.rect_filled(r, 0.0, if sel { C_SECTION_SEL } else { C_SECTION });
+            let edge = Stroke::new(2.0, Color32::WHITE);
+            painter.line_segment([r.left_top(), r.left_bottom()], edge);
+            painter.line_segment([r.right_top(), r.right_bottom()], edge);
+            if r.width() > 22.0 {
+                painter.text(r.left_top() + Vec2::new(4.0, 2.0), egui::Align2::LEFT_TOP, format!("{}", i + 1), egui::FontId::monospace(11.0), Color32::WHITE);
+            }
+        }
+
+        // pending in point
+        let playhead_t = self.player.as_ref().map(|p| p.time).unwrap_or(0.0);
+        if let Some(pin) = self.sections.pending_in {
+            let (a, b) = (pin.min(playhead_t), pin.max(playhead_t));
+            painter.rect_filled(Rect::from_min_max(Pos2::new(x_of(a), track.top()), Pos2::new(x_of(b), track.bottom())), 0.0, C_PENDING.gamma_multiply(0.25));
+            let x = x_of(pin);
+            painter.line_segment([Pos2::new(x, track.top() - 4.0), Pos2::new(x, track.bottom())], Stroke::new(2.0, C_PENDING));
+        }
+
+        // playhead
+        let px = x_of(playhead_t);
+        painter.line_segment([Pos2::new(px, rect.top() + 10.0), Pos2::new(px, rect.bottom())], Stroke::new(2.0, C_PLAYHEAD));
+        painter.add(egui::Shape::convex_polygon(
+            vec![Pos2::new(px - 5.0, rect.top() + 9.0), Pos2::new(px + 5.0, rect.top() + 9.0), Pos2::new(px, rect.top() + 15.0)],
+            C_PLAYHEAD,
+            Stroke::NONE,
+        ));
+
+        // --- interaction ---
+        let edge_at = |pos: Pos2, list: &[crate::sections::Section]| -> Option<(usize, bool)> {
+            let mut best: Option<(usize, bool, f32)> = None;
+            for (i, s) in list.iter().enumerate() {
+                for (is_start, t) in [(true, s.start), (false, s.end)] {
+                    let d = (x_of(t) - pos.x).abs();
+                    if d <= EDGE_GRAB_PX && best.is_none_or(|b| d < b.2) {
+                        best = Some((i, is_start, d));
+                    }
+                }
+            }
+            best.map(|(i, s, _)| (i, s))
+        };
+
+        if let Some(pos) = resp.hover_pos() {
+            if self.drag.is_none() && edge_at(pos, self.sections.list()).is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            let t = t_of(pos.x);
+            resp.clone().on_hover_text_at_pointer(fmt_time(t));
+        }
+
+        if resp.drag_started()
+            && let Some(pos) = resp.interact_pointer_pos() {
+                if let Some((idx, is_start)) = edge_at(pos, self.sections.list()) {
+                    self.sections.checkpoint();
+                    self.sections.selected = Some(idx);
+                    self.drag = Some(Drag::Edge { idx, is_start });
+                } else {
+                    self.drag = Some(Drag::Scrub);
+                    if let Some(p) = self.player.as_mut() {
+                        self.was_playing_before_scrub = !p.paused;
+                        p.pause();
+                    }
+                }
+            }
+        if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos() {
+                let t = t_of(pos.x);
+                match self.drag {
+                    Some(Drag::Edge { idx, is_start }) => {
+                        self.sections.set_edge(idx, is_start, t, dur);
+                        let s = self.sections.list()[idx];
+                        if let Some(p) = self.player.as_mut() {
+                            p.seek(if is_start { s.start } else { s.end });
+                        }
+                    }
+                    Some(Drag::Scrub) => {
+                        if let Some(p) = self.player.as_mut() {
+                            p.seek(t);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        if resp.drag_stopped() {
+            if matches!(self.drag, Some(Drag::Scrub)) && self.was_playing_before_scrub
+                && let Some(p) = self.player.as_mut() {
+                    p.toggle_pause();
+                }
+            self.drag = None;
+        }
+        if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos() {
+                let t = t_of(pos.x);
+                self.sections.selected = self.sections.index_at(t);
+                if let Some(p) = self.player.as_mut() {
+                    p.seek(t);
+                }
+            }
+        if resp.double_clicked() {
+            // double-click a section: jump to its start
+            if let Some(i) = self.sections.selected {
+                let s = self.sections.list()[i];
+                if let Some(p) = self.player.as_mut() {
+                    p.seek(s.start);
+                }
+            }
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            let loaded = self.player.as_ref().is_some_and(|p| p.loaded);
+            if ui.button("Open").on_hover_text("Ctrl+O").clicked() {
+                self.open_dialog(ctx);
+            }
+            ui.separator();
+            ui.add_enabled_ui(loaded, |ui| {
+                if let Some(p) = self.player.as_mut() {
+                    if ui.button("|<").on_hover_text("previous frame  ( , )").clicked() {
+                        p.frame_step(false);
+                    }
+                    let label = if p.paused { "Play" } else { "Pause" };
+                    if ui.button(label).on_hover_text("play / pause  (Space)").clicked() {
+                        p.toggle_pause();
+                    }
+                    if ui.button(">|").on_hover_text("next frame  ( . )").clicked() {
+                        p.frame_step(true);
+                    }
+                    ui.monospace(format!("{} / {}", fmt_time(p.time), fmt_time(p.duration)));
+                }
+                ui.separator();
+                let t = self.player.as_ref().map(|p| p.time).unwrap_or(0.0);
+                if ui.button("In").on_hover_text("mark in  (I)").clicked() {
+                    self.sections.mark_in(t);
+                }
+                if ui.button("Out").on_hover_text("mark out  (O)").clicked() && !self.sections.mark_out(t) {
+                    self.set_status("section too short", C_ERR);
+                }
+                let can_del = self.sections.selected.is_some();
+                if ui.add_enabled(can_del, egui::Button::new("Remove")).on_hover_text("remove selected section  (Del)").clicked()
+                    && let Some(i) = self.sections.selected {
+                        self.sections.remove(i);
+                    }
+                if ui.add_enabled(!self.sections.is_empty(), egui::Button::new("Clear")).on_hover_text("remove all sections (undo with Ctrl+Z)").clicked() {
+                    self.sections.clear_sections();
+                }
+                ui.separator();
+                let n = self.sections.list().len();
+                ui.monospace(format!("{n} section{} · {}", if n == 1 { "" } else { "s" }, fmt_time(self.sections.total_len())));
+                ui.separator();
+                self.audio_menu(ui);
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.selectable_label(self.show_settings, "Settings").clicked() {
+                    self.show_settings = !self.show_settings;
+                }
+                ui.separator();
+                if let Some(ex) = &self.exporting {
+                    if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                        ex.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui.add(egui::ProgressBar::new(ex.frac).desired_width(180.0).text(format!("{} {:.0}%", ex.stage, ex.frac * 100.0)));
+                } else {
+                    let enabled = loaded && !self.sections.is_empty() && self.info.is_some();
+                    let btn = egui::Button::new(format!("Export ({})", self.settings.cut_mode.short()));
+                    if ui.add_enabled(enabled, btn).on_hover_text("join all sections into one file  (E)").clicked() {
+                        self.start_export();
+                    }
+                }
+            });
+        });
+    }
+
+    fn audio_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(info) = &self.info else { return };
+        let total = info.audio.len();
+        if total == 0 {
+            ui.weak("no audio");
+            return;
+        }
+        let kept = self.audio_keep.iter().filter(|k| **k).count();
+        let title = match kept {
+            0 => "Audio: removed".to_string(),
+            k if k == total => format!("Audio: all {total}"),
+            k => format!("Audio: {k}/{total}"),
+        };
+        let labels: Vec<String> = info.audio.iter().map(|a| a.label()).collect();
+        let mut listen_changed = false;
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new(title).config(config).ui(ui, |ui| {
+            ui.label("Tracks to keep in the export");
+            egui::Grid::new("audio_tracks").num_columns(2).show(ui, |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    ui.checkbox(&mut self.audio_keep[i], format!("{}: {label}", i + 1));
+                    if ui.selectable_label(self.audio_listen == Some(i), "listen").on_hover_text("play this track").clicked() {
+                        self.audio_listen = Some(i);
+                        listen_changed = true;
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Keep all").clicked() {
+                    self.audio_keep.iter_mut().for_each(|k| *k = true);
+                }
+                if ui.button("Remove all").on_hover_text("export without any audio").clicked() {
+                    self.audio_keep.iter_mut().for_each(|k| *k = false);
+                }
+            });
+        });
+        if listen_changed && let (Some(p), Some(i)) = (&self.player, self.audio_listen) {
+            p.set_audio_track(Some(i));
+        }
+    }
+
+    fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        let before = format!("{:?}", self.settings);
+        ui.heading("Settings");
+        ui.separator();
+
+        ui.label("Cut mode");
+        egui::ComboBox::from_id_salt("cut_mode")
+            .width(ui.available_width())
+            .selected_text(self.settings.cut_mode.label())
+            .show_ui(ui, |ui| {
+                for m in CutMode::ALL {
+                    ui.selectable_value(&mut self.settings.cut_mode, m, m.label());
+                }
+            });
+        let note = match self.settings.cut_mode {
+            CutMode::Fast => "No re-encoding, near-instant. Each section starts on the keyframe before your in point (shaded on the timeline).",
+            CutMode::Smart => "Re-encodes only from each in point to the next keyframe and copies the rest. Close to exact and still quick. Audio is re-encoded.",
+            CutMode::Accurate => "Re-encodes everything to H.264. Frame exact, slowest.",
+        };
+        ui.add(egui::Label::new(egui::RichText::new(note).weak()).wrap());
+        if let Some(kfs) = &self.keyframes
+            && kfs.len() > 1
+        {
+            let avg = (kfs[kfs.len() - 1] - kfs[0]) / (kfs.len() - 1) as f64;
+            ui.label(egui::RichText::new(format!("This file: keyframe every ~{avg:.1}s")).weak());
+        }
+        if let Some(info) = &self.info
+            && self.settings.cut_mode == CutMode::Smart
+            && export::effective_mode(CutMode::Smart, info) != CutMode::Smart
+        {
+            ui.colored_label(C_ERR, egui::RichText::new("Smart mode isn't supported for this codec; will use Accurate."));
+        }
+
+        ui.add_space(8.0);
+        ui.label("Re-encode quality");
+        ui.add(egui::Slider::new(&mut self.settings.crf, 14..=32).text("CRF (lower = better)"));
+        egui::ComboBox::from_label("preset")
+            .selected_text(self.settings.preset.clone())
+            .show_ui(ui, |ui| {
+                for p in PRESETS {
+                    ui.selectable_value(&mut self.settings.preset, p.to_string(), p);
+                }
+            });
+
+        ui.add_space(8.0);
+        ui.label("Output folder (empty = next to source)");
+        ui.text_edit_singleline(&mut self.settings.output_dir);
+        ui.horizontal(|ui| {
+            ui.label("Filename suffix");
+            ui.add(egui::TextEdit::singleline(&mut self.settings.suffix).desired_width(80.0));
+        });
+        ui.checkbox(&mut self.settings.copy_to_clipboard, "Copy file to clipboard after export");
+
+        ui.add_space(8.0);
+        ui.label("Playback");
+        if ui.checkbox(&mut self.settings.hwdec, "Hardware decoding").changed()
+            && let Some(p) = &self.player {
+                p.set_hwdec(self.settings.hwdec);
+            }
+        if ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=100.0).text("volume")).changed()
+            && let Some(p) = &self.player {
+                p.set_volume(self.settings.volume);
+            }
+
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new("Shortcuts").default_open(false).show(ui, |ui| {
+            egui::Grid::new("keys").striped(true).show(ui, |ui| {
+                for (k, d) in [
+                    ("Space", "play / pause"),
+                    ("← / →", "seek 1s (Shift: 5s)"),
+                    (", / .", "previous / next frame"),
+                    ("Home / End", "start / end"),
+                    ("I", "mark in"),
+                    ("O", "mark out (adds section)"),
+                    ("Del", "remove selected section"),
+                    ("E", "export"),
+                    ("Esc", "cancel in point / export"),
+                    ("Ctrl+Z / Ctrl+Y", "undo / redo"),
+                    ("Ctrl+O", "open file"),
+                ] {
+                    ui.monospace(k);
+                    ui.label(d);
+                    ui.end_row();
+                }
+            });
+            ui.label(egui::RichText::new("Drag section edges on the timeline to adjust them.").weak());
+        });
+
+        if format!("{:?}", self.settings) != before {
+            self.settings.save();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if let Some(p) = self.player.as_mut() {
+            p.poll();
+        }
+        self.poll_background();
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if let Some(p) = dropped.into_iter().next() {
+            self.open(&ctx, p);
+        }
+        self.handle_keys(&ctx);
+
+        egui::Panel::bottom("status")
+            .exact_size(22.0)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.colored_label(self.status_color, egui::RichText::new(&self.status).monospace());
+                });
+            });
+        egui::Panel::bottom("controls").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.timeline(ui);
+            ui.add_space(2.0);
+            self.controls(ui, &ctx);
+            ui.add_space(2.0);
+        });
+        if self.show_settings {
+            egui::Panel::right("settings").default_size(300.0).resizable(true).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.settings_panel(ui));
+            });
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+            match (&self.player, &self.player_err) {
+                (_, Some(err)) => {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, err, egui::FontId::proportional(16.0), C_ERR);
+                }
+                (Some(p), None) if self.file.is_some() => p.paint(ui, rect),
+                _ => {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "drop a video here  ·  Ctrl+O to open", egui::FontId::proportional(18.0), Color32::from_gray(110));
+                }
+            }
+            // clicking the video toggles playback
+            let resp = ui.allocate_rect(rect, Sense::click());
+            if resp.clicked() && let Some(p) = self.player.as_mut() && p.loaded {
+                p.toggle_pause();
+            }
+        });
+
+        let playing = self.player.as_ref().is_some_and(|p| !p.paused);
+        if playing || self.exporting.is_some() || self.load_rx.is_some() && self.keyframes.is_none() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(ex) = &self.exporting {
+            ex.cancel.store(true, Ordering::Relaxed);
+            // the worker deletes the partial file when it notices the cancel
+            let _ = &ex.output;
+        }
+        if let Some(p) = &self.player {
+            p.shutdown(gl);
+        }
+        self.settings.save();
+    }
+}
+
+fn style(ctx: &egui::Context) {
+    ctx.set_visuals(egui::Visuals::dark());
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(6.0, 4.0);
+        s.spacing.button_padding = Vec2::new(8.0, 3.0);
+        s.visuals.panel_fill = Color32::from_rgb(28, 29, 33);
+        s.visuals.window_fill = Color32::from_rgb(28, 29, 33);
+    });
+}
+
+pub fn fmt_time(t: f64) -> String {
+    let t = t.max(0.0);
+    let ms = (t * 1000.0).round() as u64;
+    let (m, s, ms) = (ms / 60_000, (ms / 1000) % 60, ms % 1000);
+    format!("{m}:{s:02}.{ms:03}")
+}
+
+fn fmt_ruler(t: f64, step: f64) -> String {
+    let m = (t / 60.0).floor() as u64;
+    let s = t - m as f64 * 60.0;
+    if step < 1.0 { format!("{m}:{s:04.1}") } else { format!("{m}:{:02}", s.round() as u64) }
+}
+
+fn human_size(b: u64) -> String {
+    let b = b as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", b / 1024.0 / 1024.0 / 1024.0)
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / 1024.0 / 1024.0)
+    } else {
+        format!("{:.0} KB", b / 1024.0)
+    }
+}
+
+/// Put the file on the clipboard as a file (text/uri-list) so it can be pasted into chat apps.
+fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
+    let abs = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let mut uri = String::from("file://");
+    for b in abs.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let mut child = std::process::Command::new("wl-copy")
+        .args(["--type", "text/uri-list"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("wl-copy: {e}"))?;
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(format!("{uri}\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    // wl-copy forks into the background to serve the clipboard; reap the parent
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}

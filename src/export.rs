@@ -1,0 +1,530 @@
+//! Export: join all marked sections into one file with ffmpeg.
+
+use crate::probe::{self, MediaInfo};
+use crate::sections::Section;
+use crate::settings::{CutMode, Settings};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
+
+pub enum Msg {
+    Progress { frac: f32, stage: String },
+    Done(Result<PathBuf, String>),
+}
+
+#[derive(Clone)]
+pub struct Job {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub sections: Vec<Section>,
+    pub mode: CutMode,
+    pub crf: u8,
+    pub preset: String,
+    pub info: MediaInfo,
+    /// Needed for fast/smart; probed on demand if missing.
+    pub keyframes: Option<Vec<f64>>,
+    /// Source audio track indices (0-based among audio streams) to keep, in output order.
+    /// Empty = export without audio.
+    pub audio_tracks: Vec<usize>,
+}
+
+/// `-c:a:N <codec> -b:a:N <rate>` for output audio stream `out_idx`.
+fn audio_stream_args(info: &MediaInfo, src_idx: usize, out_idx: usize, ext: &str) -> Vec<String> {
+    let track = &info.audio[src_idx];
+    let mut a = audio_args(&track.codec, ext);
+    a[0] = format!("-c:a:{out_idx}");
+    a[2] = format!("-b:a:{out_idx}");
+    // filtered audio loses its stream tags; carry title/language over
+    if let Some(t) = &track.title {
+        a.extend([format!("-metadata:s:a:{out_idx}"), format!("title={t}")]);
+    }
+    if let Some(l) = &track.language {
+        a.extend([format!("-metadata:s:a:{out_idx}"), format!("language={l}")]);
+    }
+    a
+}
+
+/// Pick a free output path: `<dir>/<stem><suffix>.<ext>`, then `<suffix>2`, `<suffix>3`, ...
+pub fn output_path(input: &Path, settings: &Settings, mode: CutMode, info: &MediaInfo) -> PathBuf {
+    let dir = if settings.output_dir.trim().is_empty() {
+        input.parent().map(Path::to_path_buf).unwrap_or_default()
+    } else {
+        PathBuf::from(settings.output_dir.trim())
+    };
+    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("clip".into());
+    let ext = output_ext(input, effective_mode(mode, info));
+    let suffix = if settings.suffix.is_empty() { "_cut" } else { settings.suffix.as_str() };
+    for n in 1.. {
+        let name = if n == 1 {
+            format!("{stem}{suffix}.{ext}")
+        } else {
+            format!("{stem}{suffix}{n}.{ext}")
+        };
+        let p = dir.join(name);
+        if !p.exists() && p != input {
+            return p;
+        }
+    }
+    unreachable!()
+}
+
+fn src_ext(input: &Path) -> String {
+    input.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+fn output_ext(input: &Path, mode: CutMode) -> String {
+    let ext = src_ext(input);
+    match mode {
+        // re-encoded output is h264 + aac/opus: keep containers that can hold that
+        CutMode::Accurate => match ext.as_str() {
+            "mp4" | "mov" | "mkv" | "m4v" => ext,
+            _ => "mp4".into(),
+        },
+        _ if ext.is_empty() => "mkv".into(),
+        _ => ext,
+    }
+}
+
+/// Smart mode needs an encoder that matches the source video codec.
+fn smart_encoder(info: &MediaInfo) -> Option<(&'static str, &'static str)> {
+    // (ffmpeg encoder, mp4 tag that allows in-band parameter sets)
+    match info.vcodec.as_deref()? {
+        "h264" => Some(("libx264", "avc3")),
+        "hevc" if has_encoder("libx265") => Some(("libx265", "hev1")),
+        _ => None,
+    }
+}
+
+pub fn effective_mode(mode: CutMode, info: &MediaInfo) -> CutMode {
+    match mode {
+        CutMode::Smart if info.has_video() && smart_encoder(info).is_none() => CutMode::Accurate,
+        m => m,
+    }
+}
+
+fn has_encoder(name: &str) -> bool {
+    static ENCODERS: OnceLock<String> = OnceLock::new();
+    let list = ENCODERS.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    });
+    list.lines().any(|l| l.split_whitespace().nth(1) == Some(name))
+}
+
+/// Audio encoder args for re-encoded audio, staying close to the source codec.
+fn audio_args(acodec: &str, ext: &str) -> Vec<String> {
+    let opus_ok = matches!(ext, "mp4" | "mkv" | "webm" | "mka" | "mov" | "m4v");
+    if acodec == "opus" && opus_ok && has_encoder("libopus") {
+        vec!["-c:a".into(), "libopus".into(), "-b:a".into(), "160k".into()]
+    } else {
+        vec!["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]
+    }
+}
+
+/// `-t` value for a stream-copy cut of `len` seconds: stop half a frame early so the boundary frame
+/// isn't included. With B-frames, copy cuts by decode time and overshoots by the reorder delay;
+/// trimming that would drop referenced frames, so it's kept and measured instead (see `part_len`).
+fn copy_len(len: f64, info: &MediaInfo) -> f64 {
+    if !info.has_video() || info.fps <= 0.0 {
+        return len;
+    }
+    (len - 0.5 / info.fps).max(0.5 / info.fps)
+}
+
+/// Real length of a stream-copied video part, for the concat list.
+fn part_len(path: &Path, nominal: f64, info: &MediaInfo) -> f64 {
+    if info.reorder == 0 || info.fps <= 0.0 {
+        // no overshoot: the nominal length is exact (and right for variable frame rate sources)
+        return nominal;
+    }
+    Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .ok()
+        // mpegts lists the stream once per program: take the first value
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.trim().parse::<f64>().ok()))
+        .map(|n| n / info.fps)
+        .unwrap_or(nominal)
+}
+
+/// Quarter of a frame. Re-encoded cuts are shifted back by this so a frame sitting exactly on a
+/// cut point (with a few µs of timestamp jitter, common in screen recordings) is consistently
+/// included at an in point and excluded at an out point.
+fn quarter_frame(info: &MediaInfo) -> f64 {
+    if info.fps > 0.0 { 0.25 / info.fps } else { 0.0 }
+}
+
+fn ts(t: f64) -> String {
+    format!("{:.6}", t.max(0.0))
+}
+
+struct Runner<'a> {
+    tx: &'a Sender<Msg>,
+    cancel: &'a AtomicBool,
+    total_weight: f64,
+    done_weight: f64,
+}
+
+impl Runner<'_> {
+    /// Run one ffmpeg command; `weight` is this step's share of the progress bar, `dur` the expected
+    /// output duration used to turn ffmpeg's out_time into a fraction.
+    fn ffmpeg(&mut self, stage: &str, args: &[String], dur: f64, weight: f64) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let mut child = Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not run ffmpeg: {e}"))?;
+
+        let mut stderr = child.stderr.take().unwrap();
+        let err_thread = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            s
+        });
+
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        for line in stdout.lines().map_while(Result::ok) {
+            if self.cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("cancelled".into());
+            }
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()) {
+                let f = if dur > 0.0 { (us / 1e6 / dur).clamp(0.0, 1.0) } else { 0.0 };
+                self.report(stage, self.done_weight + f * weight);
+            }
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let err = err_thread.join().unwrap_or_default();
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        if !status.success() {
+            let tail: Vec<&str> = err.lines().rev().take(6).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            return Err(format!("ffmpeg failed during {stage}:\n{}", tail.join("\n")));
+        }
+        self.done_weight += weight;
+        self.report(stage, self.done_weight);
+        Ok(())
+    }
+
+    fn report(&self, stage: &str, w: f64) {
+        let frac = if self.total_weight > 0.0 { (w / self.total_weight) as f32 } else { 0.0 };
+        let _ = self.tx.send(Msg::Progress { frac: frac.clamp(0.0, 1.0), stage: stage.to_string() });
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = std::env::temp_dir().join(format!("vidtrimmer-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&p).map_err(|e| format!("could not create temp dir: {e}"))?;
+        Ok(Self(p))
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn s<T: AsRef<str>>(v: T) -> String {
+    v.as_ref().to_string()
+}
+
+fn p(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// `files`: (path, exact duration). Giving the duration stops the concat demuxer from guessing it
+/// from container metadata, which leaves small timestamp gaps at the joins.
+fn concat_list(dir: &TempDir, name: &str, files: &[(PathBuf, f64)]) -> Result<PathBuf, String> {
+    let mut txt = String::from("ffconcat version 1.0\n");
+    for (f, dur) in files {
+        // ffconcat quoting: wrap in single quotes, escape embedded quotes
+        txt.push_str(&format!("file '{}'\nduration {}\n", p(f).replace('\'', "'\\''"), ts(*dur)));
+    }
+    let path = dir.file(name);
+    std::fs::write(&path, txt).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn container_args(out: &Path) -> Vec<String> {
+    match src_ext(out).as_str() {
+        "mp4" | "mov" | "m4v" => vec![s("-movflags"), s("+faststart")],
+        _ => vec![],
+    }
+}
+
+/// Run the export on the current thread (call from a worker thread).
+pub fn run(mut job: Job, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
+    let res = run_inner(&mut job, &tx, &cancel);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&job.output);
+    }
+    let _ = tx.send(Msg::Done(res.map(|_| job.output.clone())));
+}
+
+fn run_inner(job: &mut Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
+    if job.sections.is_empty() {
+        return Err("no sections marked".into());
+    }
+    if job.output == job.input {
+        return Err("output would overwrite the source".into());
+    }
+    if let Some(&bad) = job.audio_tracks.iter().find(|&&k| k >= job.info.audio.len()) {
+        return Err(format!("audio track {} does not exist", bad + 1));
+    }
+    if !job.info.has_video() && job.audio_tracks.is_empty() {
+        return Err("nothing to export: no video and all audio tracks removed".into());
+    }
+    let mode = effective_mode(job.mode, &job.info);
+    if mode != CutMode::Accurate && job.info.has_video() && job.keyframes.is_none() {
+        let _ = tx.send(Msg::Progress { frac: 0.0, stage: "reading keyframes".into() });
+        job.keyframes = Some(probe::keyframes(&job.input, job.info.start_time)?);
+    }
+    let tmp = TempDir::new()?;
+    match mode {
+        CutMode::Fast => fast(job, &tmp, tx, cancel),
+        CutMode::Smart => smart(job, &tmp, tx, cancel),
+        CutMode::Accurate => accurate(job, tx, cancel),
+    }
+}
+
+/// Stream copy; each section starts at the keyframe at or before its in point.
+fn fast(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
+    let kfs = job.keyframes.as_deref().unwrap_or(&[]);
+    let spans: Vec<(f64, f64)> = job
+        .sections
+        .iter()
+        .map(|s| {
+            let start = if job.info.has_video() { probe::kf_at_or_before(kfs, s.start) } else { s.start };
+            (start, s.end)
+        })
+        .collect();
+    let total: f64 = spans.iter().map(|(a, b)| b - a).sum();
+    let single = spans.len() == 1;
+    let mut r = Runner { tx, cancel, total_weight: total * if single { 1.0 } else { 1.2 }, done_weight: 0.0 };
+
+    let mut parts = Vec::new();
+    for (i, &(a, b)) in spans.iter().enumerate() {
+        let out = if single { job.output.clone() } else { tmp.file(&format!("part{i}.mkv")) };
+        let mut args = vec![
+            // nudge past the keyframe so the demuxer seeks exactly onto it, not the one before
+            s("-ss"), ts(a + 0.0005), s("-i"), p(&job.input), s("-t"), ts(copy_len(b - a, &job.info)),
+            s("-map"), s("0:v:0?"),
+        ];
+        for &k in &job.audio_tracks {
+            args.extend([s("-map"), format!("0:a:{k}")]);
+        }
+        args.extend([s("-c"), s("copy"), s("-avoid_negative_ts"), s("make_zero")]);
+        if single {
+            args.extend(container_args(&out));
+        }
+        args.push(p(&out));
+        r.ffmpeg(&format!("copying section {}/{}", i + 1, spans.len()), &args, b - a, b - a)?;
+        let len = if single { b - a } else { part_len(&out, b - a, &job.info) };
+        parts.push((out, len));
+    }
+    if !single {
+        let list = concat_list(tmp, "parts.txt", &parts)?;
+        let mut args = vec![
+            s("-f"), s("concat"), s("-safe"), s("0"), s("-i"), p(&list),
+            s("-map"), s("0"), s("-c"), s("copy"),
+        ];
+        args.extend(container_args(&job.output));
+        args.push(p(&job.output));
+        r.ffmpeg("joining", &args, total, total * 0.2)?;
+    }
+    Ok(())
+}
+
+/// Re-encode from each in point to the next keyframe, copy from there to the out point.
+/// Audio is re-encoded in one pass (cheap) so it lines up exactly.
+fn smart(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
+    let info = &job.info;
+    if !info.has_video() {
+        return accurate(job, tx, cancel);
+    }
+    let (encoder, tag) = smart_encoder(info).ok_or("no matching encoder for smart mode")?;
+    let kfs = job.keyframes.as_deref().unwrap_or(&[]);
+    let frame = if info.fps > 0.0 { 1.0 / info.fps } else { 1.0 / 30.0 };
+    let total = job.sections.iter().map(Section::len).sum::<f64>();
+    let naudio = job.audio_tracks.len();
+
+    // (start, end, encode?) pieces
+    let mut pieces: Vec<(f64, f64, bool)> = Vec::new();
+    for sec in &job.sections {
+        match probe::kf_at_or_after(kfs, sec.start) {
+            Some(k) if k < sec.end - frame => {
+                if k - sec.start > frame * 0.5 {
+                    pieces.push((sec.start, k, true));
+                }
+                pieces.push((k, sec.end, false));
+            }
+            _ => pieces.push((sec.start, sec.end, true)),
+        }
+    }
+    let enc_len: f64 = pieces.iter().filter(|p| p.2).map(|p| p.1 - p.0).sum();
+    // re-encoding costs far more per second than copying
+    let enc_w = 8.0;
+    let total_weight = enc_len * enc_w + (total - enc_len) + if naudio > 0 { total * 0.5 } else { 0.0 } + total * 0.2;
+    let mut r = Runner { tx, cancel, total_weight, done_weight: 0.0 };
+
+    let mut parts = Vec::new();
+    for (i, &(a, b, encode)) in pieces.iter().enumerate() {
+        let out = tmp.file(&format!("v{i}.ts"));
+        let len = if encode { b - a } else { copy_len(b - a, info) };
+        let seek = if encode { a - quarter_frame(info) } else { a + 0.0005 };
+        let mut args = vec![s("-ss"), ts(seek), s("-i"), p(&job.input), s("-t"), ts(len)];
+        args.extend([s("-map"), s("0:v:0"), s("-an"), s("-sn"), s("-dn")]);
+        if encode {
+            args.extend([s("-c:v"), s(encoder), s("-preset"), job.preset.clone(), s("-crf"), job.crf.to_string()]);
+            if let Some(pf) = &info.pix_fmt {
+                args.extend([s("-pix_fmt"), pf.clone()]);
+            }
+            if encoder == "libx265" {
+                args.extend([s("-x265-params"), s("log-level=error")]);
+            }
+        } else {
+            args.extend([s("-c:v"), s("copy")]);
+        }
+        args.extend([s("-f"), s("mpegts"), p(&out)]);
+        let (stage, w) = if encode {
+            (format!("encoding edge {}/{}", i + 1, pieces.len()), (b - a) * enc_w)
+        } else {
+            (format!("copying {}/{}", i + 1, pieces.len()), b - a)
+        };
+        r.ffmpeg(&stage, &args, b - a, w)?;
+        let len = if encode { b - a } else { part_len(&out, b - a, info) };
+        parts.push((out, len));
+    }
+    let vlist = concat_list(tmp, "video.txt", &parts)?;
+    let out_ext = src_ext(&job.output);
+
+    let audio = if naudio > 0 {
+        let apath = tmp.file("audio.mka");
+        let mut args = Vec::new();
+        let q = quarter_frame(info);
+        for sec in &job.sections {
+            args.extend([s("-ss"), ts(sec.start - q), s("-to"), ts(sec.end - q), s("-i"), p(&job.input)]);
+        }
+        let n = job.sections.len();
+        let mut graph = String::new();
+        for (j, &k) in job.audio_tracks.iter().enumerate() {
+            for i in 0..n {
+                graph.push_str(&format!("[{i}:a:{k}]"));
+            }
+            graph.push_str(&format!("concat=n={n}:v=0:a=1[a{j}];"));
+        }
+        graph.pop();
+        args.extend([s("-filter_complex"), graph]);
+        for (j, &k) in job.audio_tracks.iter().enumerate() {
+            args.extend([s("-map"), format!("[a{j}]")]);
+            args.extend(audio_stream_args(info, k, j, &out_ext));
+        }
+        args.push(p(&apath));
+        r.ffmpeg("encoding audio", &args, total, total * 0.5)?;
+        Some(apath)
+    } else {
+        None
+    };
+
+    let mut args = vec![s("-f"), s("concat"), s("-safe"), s("0"), s("-i"), p(&vlist)];
+    if let Some(a) = &audio {
+        args.extend([s("-i"), p(a)]);
+    }
+    args.extend([s("-map"), s("0:v")]);
+    if audio.is_some() {
+        args.extend([s("-map"), s("1:a")]);
+    }
+    args.extend([s("-c"), s("copy")]);
+    if matches!(out_ext.as_str(), "mp4" | "mov" | "m4v") {
+        // the re-encoded edges carry different codec parameters than the copied parts;
+        // avc3/hev1 keeps them in-band so players switch cleanly
+        args.extend([s("-tag:v"), s(tag)]);
+    }
+    args.extend(container_args(&job.output));
+    args.push(p(&job.output));
+    r.ffmpeg("joining", &args, total, total * 0.2)
+}
+
+/// Full re-encode, frame exact.
+fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
+    let info = &job.info;
+    let total = job.sections.iter().map(Section::len).sum::<f64>();
+    let mut r = Runner { tx, cancel, total_weight: total, done_weight: 0.0 };
+    let n = job.sections.len();
+    let naudio = job.audio_tracks.len();
+    let v = usize::from(info.has_video());
+    let out_ext = src_ext(&job.output);
+
+    let mut args = Vec::new();
+    let q = quarter_frame(info);
+    for sec in &job.sections {
+        args.extend([s("-ss"), ts(sec.start - q), s("-to"), ts(sec.end - q), s("-i"), p(&job.input)]);
+    }
+    // reset each section to start at 0 so the joins don't inherit the quarter-frame offset
+    let mut graph = String::new();
+    for i in 0..n {
+        if v == 1 {
+            graph.push_str(&format!("[{i}:v:0]setpts=PTS-STARTPTS[v{i}];"));
+        }
+        for (j, &k) in job.audio_tracks.iter().enumerate() {
+            graph.push_str(&format!("[{i}:a:{k}]asetpts=PTS-STARTPTS[a{i}_{j}];"));
+        }
+    }
+    for i in 0..n {
+        if v == 1 {
+            graph.push_str(&format!("[v{i}]"));
+        }
+        for j in 0..naudio {
+            graph.push_str(&format!("[a{i}_{j}]"));
+        }
+    }
+    graph.push_str(&format!("concat=n={n}:v={v}:a={naudio}"));
+    if v == 1 {
+        graph.push_str("[v]");
+    }
+    for k in 0..naudio {
+        graph.push_str(&format!("[a{k}]"));
+    }
+    args.extend([s("-filter_complex"), graph]);
+    if v == 1 {
+        args.extend([
+            s("-map"), s("[v]"), s("-c:v"), s("libx264"), s("-preset"), job.preset.clone(),
+            s("-crf"), job.crf.to_string(), s("-pix_fmt"), s("yuv420p"),
+            // keep source frame timing; don't let the muxer duplicate/drop frames
+            s("-fps_mode"), s("passthrough"),
+        ]);
+    }
+    for (j, &k) in job.audio_tracks.iter().enumerate() {
+        args.extend([s("-map"), format!("[a{j}]")]);
+        args.extend(audio_stream_args(info, k, j, &out_ext));
+    }
+    args.extend(container_args(&job.output));
+    args.push(p(&job.output));
+    r.ffmpeg("encoding", &args, total, total)
+}
