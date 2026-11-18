@@ -665,7 +665,7 @@ impl App {
             ui.add(egui::DragValue::new(&mut self.settings.target_mb).range(0.5..=4000.0).speed(0.1).max_decimals(1).suffix(" MB"));
         });
         ui.horizontal_wrapped(|ui| {
-            for mb in [8.0, 10.0, 25.0, 50.0, 100.0] {
+            for mb in [8.0, 10.0, 25.0, 50.0, 100.0, 500.0] {
                 if ui.selectable_label((self.settings.target_mb - mb).abs() < 0.01, format!("{mb:.0}")).clicked() {
                     self.settings.target_mb = mb;
                 }

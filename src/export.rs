@@ -578,6 +578,8 @@ pub struct FitPlan {
     pub dedupe: bool,
     /// frames per second that actually get encoded
     pub effective_fps: f64,
+    /// video bitrate was limited to the source's (a bigger target wouldn't look any better)
+    pub capped: bool,
 }
 
 /// Count a source as having repeated frames when at least this share of frames are duplicates.
@@ -587,6 +589,9 @@ impl FitPlan {
     pub fn describe(&self) -> String {
         let audio: u32 = self.audio_kbps.iter().sum();
         let mut s = format!("video {}", kbps(self.video_kbps));
+        if self.capped {
+            s.push_str(" (source bitrate)");
+        }
         if !self.audio_kbps.is_empty() {
             s.push_str(&format!(" · audio {}", kbps(audio)));
         }
@@ -665,11 +670,17 @@ pub fn plan_fit(
             fps_changed: false,
             dedupe: false,
             effective_fps: 0.0,
+            capped: false,
         });
     }
-    let video_kbps = total_kbps - audio_sum;
+    let mut video_kbps = total_kbps - audio_sum;
     if video_kbps < MIN_VIDEO_KBPS {
         return Err(too_small(duration, audio_sum + MIN_VIDEO_KBPS, target_bytes));
+    }
+    // re-encoding above the source bitrate only makes a bigger file, not a better one
+    let capped = info.video_kbps > 0.0 && video_kbps > info.video_kbps;
+    if capped {
+        video_kbps = info.video_kbps;
     }
 
     let (sw, sh) = (info.width.max(2), info.height.max(2));
@@ -712,6 +723,7 @@ pub fn plan_fit(
         fps_changed: (fps - sfps).abs() > 0.01,
         dedupe,
         effective_fps: effective(fps),
+        capped,
     })
 }
 
@@ -871,6 +883,17 @@ mod tests {
         assert!(dedup.dedupe);
         assert!(dedup.height * dedup.width >= plain.height * plain.width, "{plain:?} vs {dedup:?}");
         assert!(dedup.effective_fps <= 20.0);
+    }
+
+    #[test]
+    fn big_target_caps_at_source_bitrate() {
+        let info = MediaInfo { video_kbps: 29_000.0, ..gsr() };
+        let p = plan_fit(&info, 60.0, 500_000_000, &[0], true, None).unwrap();
+        assert!(p.capped);
+        assert_eq!(p.video_kbps, 29_000);
+        assert_eq!((p.width, p.height, p.fps), (1920, 1080, 60.0));
+        // unknown source bitrate: no cap
+        assert!(!plan_fit(&gsr(), 60.0, 500_000_000, &[0], true, None).unwrap().capped);
     }
 
     #[test]

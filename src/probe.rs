@@ -12,6 +12,8 @@ pub struct MediaInfo {
     pub pix_fmt: Option<String>,
     pub width: u32,
     pub height: u32,
+    /// source video bitrate in kbit/s (0 = unknown); falls back to the whole file's bitrate
+    pub video_kbps: f64,
     pub fps: f64,
     /// B-frame reorder delay (frames); stream-copy cuts overshoot by this much
     pub reorder: u32,
@@ -74,13 +76,14 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
     let out = ffprobe(
         &[
             "-show_entries",
-            "format=duration,start_time:stream=codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate,has_b_frames,channels:stream_tags=title,language:stream_disposition=attached_pic",
+            "format=duration,start_time,bit_rate:stream=codec_type,codec_name,pix_fmt,width,height,bit_rate,avg_frame_rate,r_frame_rate,has_b_frames,channels:stream_tags=title,language:stream_disposition=attached_pic",
             "-of",
             "default=noprint_wrappers=0",
         ],
         path,
     )?;
     let mut info = MediaInfo::default();
+    let mut format_kbps = 0.0;
     let mut cur: Vec<(String, String)> = Vec::new();
     let flush = |cur: &mut Vec<(String, String)>, info: &mut MediaInfo| {
         let get = |k: &str| cur.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
@@ -91,6 +94,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
                 info.pix_fmt = get("pix_fmt");
                 info.width = get("width").and_then(|v| v.parse().ok()).unwrap_or(0);
                 info.height = get("height").and_then(|v| v.parse().ok()).unwrap_or(0);
+                info.video_kbps = get("bit_rate").and_then(|v| v.parse::<f64>().ok()).map(|b| b / 1000.0).unwrap_or(0.0);
                 let avg = get("avg_frame_rate").map(|s| parse_rate(&s)).unwrap_or(0.0);
                 let r = get("r_frame_rate").map(|s| parse_rate(&s)).unwrap_or(0.0);
                 info.fps = if avg > 0.0 { avg } else { r };
@@ -122,6 +126,9 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
             if let Some((_, v)) = cur.iter().find(|(k, _)| k == "start_time") {
                 info.start_time = v.parse().unwrap_or(0.0);
             }
+            if let Some((_, v)) = cur.iter().find(|(k, _)| k == "bit_rate") {
+                format_kbps = v.parse::<f64>().map(|b| b / 1000.0).unwrap_or(0.0);
+            }
             cur.clear();
         } else if let Some((k, v)) = line.split_once('=') {
             cur.push((k.to_string(), v.to_string()));
@@ -129,6 +136,10 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
     }
     if info.duration <= 0.0 {
         return Err("could not determine media duration".into());
+    }
+    if info.has_video() && info.video_kbps <= 0.0 {
+        // e.g. MKV has no per-stream bitrate; the whole file's is a slight overestimate
+        info.video_kbps = format_kbps;
     }
     Ok(info)
 }
