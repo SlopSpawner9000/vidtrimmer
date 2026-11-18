@@ -32,8 +32,8 @@ use std::path::PathBuf;
 const USAGE: &str = "\
 usage:
   vidtrimmer [FILE]                     open the editor
-  vidtrimmer --export FILE --sections A-B[,C-D...] [--mode fast|smart|accurate]
-             [--audio all|none|1,2...] [--out PATH]
+  vidtrimmer --export FILE --sections A-B[,C-D...] [--mode fast|smart|accurate|fit]
+             [--target-mb N] [--no-downscale] [--audio all|none|1,2...] [--out PATH]
                                         export without the GUI (times in seconds,
                                         audio tracks numbered from 1)";
 
@@ -94,6 +94,8 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
     let mut mode = None;
     let mut out = None;
     let mut audio = None;
+    let mut target_mb = None;
+    let mut no_downscale = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -101,6 +103,11 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
             "--mode" => mode = it.next().cloned(),
             "--out" => out = it.next().map(PathBuf::from),
             "--audio" => audio = it.next().cloned(),
+            "--target-mb" => {
+                let v = it.next().ok_or("--target-mb needs a value")?;
+                target_mb = Some(v.parse::<f64>().map_err(|_| format!("bad --target-mb {v}"))?);
+            }
+            "--no-downscale" => no_downscale = true,
             s if !s.starts_with("--") && file.is_none() => file = Some(PathBuf::from(s)),
             s => return Err(format!("unknown argument {s}")),
         }
@@ -112,6 +119,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
             "fast" => settings::CutMode::Fast,
             "smart" => settings::CutMode::Smart,
             "accurate" => settings::CutMode::Accurate,
+            "fit" => settings::CutMode::FitSize,
             _ => return Err(format!("unknown mode {m}")),
         };
     }
@@ -148,6 +156,8 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
         info,
         keyframes: None,
         audio_tracks,
+        target_bytes: (target_mb.unwrap_or(settings.target_mb) * 1e6) as u64,
+        allow_downscale: settings.allow_downscale && !no_downscale,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

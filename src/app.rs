@@ -239,7 +239,9 @@ impl App {
             preset: self.settings.preset.clone(),
             info,
             keyframes: self.keyframes.clone(),
-            audio_tracks: self.audio_keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect(),
+            audio_tracks: self.kept_audio(),
+            target_bytes: (self.settings.target_mb * 1e6) as u64,
+            allow_downscale: self.settings.allow_downscale,
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -583,7 +585,11 @@ impl App {
             ui.add(egui::ProgressBar::new(ex.frac).desired_width(180.0).text(format!("{} {:.0}%", ex.stage, ex.frac * 100.0)));
         } else {
             let enabled = loaded && !self.sections.is_empty() && self.info.is_some();
-            let btn = egui::Button::new(format!("Export ({})", self.settings.cut_mode.short()));
+            let label = match self.settings.cut_mode {
+                CutMode::FitSize => format!("Export (≤ {} MB)", fmt_mb(self.settings.target_mb)),
+                m => format!("Export ({})", m.short()),
+            };
+            let btn = egui::Button::new(label);
             if ui.add_enabled(enabled, btn).on_hover_text("join all sections into one file  (E)").clicked() {
                 self.start_export();
             }
@@ -633,6 +639,53 @@ impl App {
         }
     }
 
+    fn kept_audio(&self) -> Vec<usize> {
+        self.audio_keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect()
+    }
+
+    fn fit_size_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Target size");
+            ui.add(egui::DragValue::new(&mut self.settings.target_mb).range(0.5..=4000.0).speed(0.1).max_decimals(1).suffix(" MB"));
+        });
+        ui.horizontal_wrapped(|ui| {
+            for mb in [8.0, 10.0, 25.0, 50.0, 100.0] {
+                if ui.selectable_label((self.settings.target_mb - mb).abs() < 0.01, format!("{mb:.0}")).clicked() {
+                    self.settings.target_mb = mb;
+                }
+            }
+        });
+        ui.checkbox(&mut self.settings.allow_downscale, "Lower resolution / frame rate if needed")
+            .on_hover_text("When the bitrate would be too low for the source resolution, step down (e.g. 1080p60 → 720p30) for a cleaner picture");
+        // live preview of what the export will do
+        let plan = match &self.info {
+            Some(info) if !self.sections.is_empty() => Some(export::plan_fit(
+                info,
+                self.sections.total_len(),
+                (self.settings.target_mb * 1e6) as u64,
+                &self.kept_audio(),
+                self.settings.allow_downscale,
+            )),
+            _ => None,
+        };
+        match plan {
+            Some(Ok(p)) => {
+                ui.label(egui::RichText::new(p.describe()).monospace());
+                if p.scaled || p.fps_changed {
+                    ui.label(egui::RichText::new("(lowered to keep the picture clean at this bitrate)").weak());
+                }
+            }
+            Some(Err(e)) => {
+                ui.colored_label(C_ERR, e);
+            }
+            None => {
+                ui.label(egui::RichText::new("mark sections to see the bitrate plan").weak());
+            }
+        }
+        ui.label(egui::RichText::new("1 MB = 1,000,000 bytes, so it also fits limits that mean MiB.").weak());
+    }
+
     fn settings_panel(&mut self, ui: &mut egui::Ui) {
         let before = format!("{:?}", self.settings);
         ui.heading("Settings");
@@ -651,10 +704,12 @@ impl App {
             CutMode::Fast => "No re-encoding, near-instant. Each section starts on the keyframe before your in point (shaded on the timeline).",
             CutMode::Smart => "Re-encodes only from each in point to the next keyframe and copies the rest. Close to exact and still quick. Audio is re-encoded.",
             CutMode::Accurate => "Re-encodes everything to H.264. Frame exact, slowest.",
+            CutMode::FitSize => "Two-pass re-encode to H.264 + AAC MP4 at the highest bitrate that fits the target. Frame exact; takes about twice as long as Accurate.",
         };
         ui.add(egui::Label::new(egui::RichText::new(note).weak()).wrap());
         if let Some(kfs) = &self.keyframes
             && kfs.len() > 1
+            && matches!(self.settings.cut_mode, CutMode::Fast | CutMode::Smart)
         {
             let avg = (kfs[kfs.len() - 1] - kfs[0]) / (kfs.len() - 1) as f64;
             ui.label(egui::RichText::new(format!("This file: keyframe every ~{avg:.1}s")).weak());
@@ -665,10 +720,16 @@ impl App {
         {
             ui.colored_label(C_ERR, egui::RichText::new("Smart mode isn't supported for this codec; will use Accurate."));
         }
+        if self.settings.cut_mode == CutMode::FitSize {
+            self.fit_size_settings(ui);
+        }
 
         ui.add_space(8.0);
         ui.label("Re-encode quality");
-        ui.add(egui::Slider::new(&mut self.settings.crf, 14..=32).text("CRF (lower = better)"));
+        if self.settings.cut_mode != CutMode::FitSize {
+            // fit-size picks its own bitrate
+            ui.add(egui::Slider::new(&mut self.settings.crf, 14..=32).text("CRF (lower = better)"));
+        }
         egui::ComboBox::from_label("preset")
             .selected_text(self.settings.preset.clone())
             .show_ui(ui, |ui| {
@@ -819,6 +880,10 @@ fn style(ctx: &egui::Context) {
         s.visuals.panel_fill = Color32::from_rgb(28, 29, 33);
         s.visuals.window_fill = Color32::from_rgb(28, 29, 33);
     });
+}
+
+fn fmt_mb(mb: f64) -> String {
+    if (mb - mb.round()).abs() < 0.05 { format!("{mb:.0}") } else { format!("{mb:.1}") }
 }
 
 pub fn fmt_time(t: f64) -> String {

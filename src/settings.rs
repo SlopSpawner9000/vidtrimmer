@@ -10,16 +10,19 @@ pub enum CutMode {
     Smart,
     /// Re-encode everything. Exact, slowest.
     Accurate,
+    /// Two-pass re-encode targeting a file size (H.264 + AAC MP4).
+    FitSize,
 }
 
 impl CutMode {
-    pub const ALL: [CutMode; 3] = [CutMode::Fast, CutMode::Smart, CutMode::Accurate];
+    pub const ALL: [CutMode; 4] = [CutMode::Fast, CutMode::Smart, CutMode::Accurate, CutMode::FitSize];
 
     pub fn label(self) -> &'static str {
         match self {
             CutMode::Fast => "Fast (keyframe, no re-encode)",
             CutMode::Smart => "Smart (re-encode cut edges)",
             CutMode::Accurate => "Accurate (full re-encode)",
+            CutMode::FitSize => "Fit size (re-encode under a target size)",
         }
     }
 
@@ -28,6 +31,7 @@ impl CutMode {
             CutMode::Fast => "fast",
             CutMode::Smart => "smart",
             CutMode::Accurate => "accurate",
+            CutMode::FitSize => "fit",
         }
     }
 }
@@ -44,6 +48,10 @@ pub struct Settings {
     pub output_dir: String,
     pub suffix: String,
     pub copy_to_clipboard: bool,
+    /// Fit-size mode: target in MB (1 MB = 1,000,000 bytes).
+    pub target_mb: f64,
+    /// Fit-size mode: lower resolution / frame rate when the bitrate would be too low.
+    pub allow_downscale: bool,
     pub hwdec: bool,
     pub volume: f64,
 }
@@ -57,6 +65,8 @@ impl Default for Settings {
             output_dir: String::new(),
             suffix: "_cut".into(),
             copy_to_clipboard: false,
+            target_mb: 10.0,
+            allow_downscale: true,
             hwdec: true,
             volume: 70.0,
         }

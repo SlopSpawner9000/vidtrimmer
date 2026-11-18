@@ -10,6 +10,8 @@ pub struct MediaInfo {
     pub start_time: f64,
     pub vcodec: Option<String>,
     pub pix_fmt: Option<String>,
+    pub width: u32,
+    pub height: u32,
     pub fps: f64,
     /// B-frame reorder delay (frames); stream-copy cuts overshoot by this much
     pub reorder: u32,
@@ -72,7 +74,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
     let out = ffprobe(
         &[
             "-show_entries",
-            "format=duration,start_time:stream=codec_type,codec_name,pix_fmt,avg_frame_rate,r_frame_rate,has_b_frames,channels:stream_tags=title,language:stream_disposition=attached_pic",
+            "format=duration,start_time:stream=codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate,has_b_frames,channels:stream_tags=title,language:stream_disposition=attached_pic",
             "-of",
             "default=noprint_wrappers=0",
         ],
@@ -87,6 +89,8 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
             Some("video") if info.vcodec.is_none() && !attached => {
                 info.vcodec = get("codec_name");
                 info.pix_fmt = get("pix_fmt");
+                info.width = get("width").and_then(|v| v.parse().ok()).unwrap_or(0);
+                info.height = get("height").and_then(|v| v.parse().ok()).unwrap_or(0);
                 let avg = get("avg_frame_rate").map(|s| parse_rate(&s)).unwrap_or(0.0);
                 let r = get("r_frame_rate").map(|s| parse_rate(&s)).unwrap_or(0.0);
                 info.fps = if avg > 0.0 { avg } else { r };

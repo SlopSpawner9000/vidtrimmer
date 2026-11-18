@@ -30,6 +30,10 @@ pub struct Job {
     /// Source audio track indices (0-based among audio streams) to keep, in output order.
     /// Empty = export without audio.
     pub audio_tracks: Vec<usize>,
+    /// Fit-size mode target, bytes.
+    pub target_bytes: u64,
+    /// Fit-size mode: allow lowering resolution / frame rate.
+    pub allow_downscale: bool,
 }
 
 /// `-c:a:N <codec> -b:a:N <rate>` for output audio stream `out_idx`.
@@ -80,6 +84,8 @@ fn output_ext(input: &Path, mode: CutMode) -> String {
     let ext = src_ext(input);
     match mode {
         // re-encoded output is h264 + aac/opus: keep containers that can hold that
+        // H.264 + AAC in MP4: plays everywhere, including chat app embeds
+        CutMode::FitSize => "mp4".into(),
         CutMode::Accurate => match ext.as_str() {
             "mp4" | "mov" | "mkv" | "m4v" => ext,
             _ => "mp4".into(),
@@ -302,7 +308,7 @@ fn run_inner(job: &mut Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(),
         return Err("nothing to export: no video and all audio tracks removed".into());
     }
     let mode = effective_mode(job.mode, &job.info);
-    if mode != CutMode::Accurate && job.info.has_video() && job.keyframes.is_none() {
+    if matches!(mode, CutMode::Fast | CutMode::Smart) && job.info.has_video() && job.keyframes.is_none() {
         let _ = tx.send(Msg::Progress { frac: 0.0, stage: "reading keyframes".into() });
         job.keyframes = Some(probe::keyframes(&job.input, job.info.start_time)?);
     }
@@ -311,6 +317,7 @@ fn run_inner(job: &mut Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(),
         CutMode::Fast => fast(job, &tmp, tx, cancel),
         CutMode::Smart => smart(job, &tmp, tx, cancel),
         CutMode::Accurate => accurate(job, tx, cancel),
+        CutMode::FitSize => fit_size(job, &tmp, tx, cancel),
     }
 }
 
@@ -472,16 +479,13 @@ fn smart(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Res
     r.ffmpeg("joining", &args, total, total * 0.2)
 }
 
-/// Full re-encode, frame exact.
-fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
+/// Inputs + filter graph that trims every section and joins them. Outputs are labelled `[v]`
+/// (if the source has video) and `[a0]`, `[a1]`, ... for the kept audio tracks.
+fn trim_concat(job: &Job) -> (Vec<String>, String) {
     let info = &job.info;
-    let total = job.sections.iter().map(Section::len).sum::<f64>();
-    let mut r = Runner { tx, cancel, total_weight: total, done_weight: 0.0 };
     let n = job.sections.len();
     let naudio = job.audio_tracks.len();
     let v = usize::from(info.has_video());
-    let out_ext = src_ext(&job.output);
-
     let mut args = Vec::new();
     let q = quarter_frame(info);
     for sec in &job.sections {
@@ -509,11 +513,22 @@ fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), Stri
     if v == 1 {
         graph.push_str("[v]");
     }
-    for k in 0..naudio {
-        graph.push_str(&format!("[a{k}]"));
+    for j in 0..naudio {
+        graph.push_str(&format!("[a{j}]"));
     }
+    (args, graph)
+}
+
+/// Full re-encode, frame exact.
+fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
+    let info = &job.info;
+    let total = job.sections.iter().map(Section::len).sum::<f64>();
+    let mut r = Runner { tx, cancel, total_weight: total, done_weight: 0.0 };
+    let out_ext = src_ext(&job.output);
+
+    let (mut args, graph) = trim_concat(job);
     args.extend([s("-filter_complex"), graph]);
-    if v == 1 {
+    if info.has_video() {
         args.extend([
             s("-map"), s("[v]"), s("-c:v"), s("libx264"), s("-preset"), job.preset.clone(),
             s("-crf"), job.crf.to_string(), s("-pix_fmt"), s("yuv420p"),
@@ -528,4 +543,285 @@ fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), Stri
     args.extend(container_args(&job.output));
     args.push(p(&job.output));
     r.ffmpeg("encoding", &args, total, total)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fit size: two-pass encode at a bitrate computed from the target size.
+
+/// Below this many bits per pixel per frame, x264 output gets visibly blocky; step down the
+/// resolution / frame rate instead.
+const MIN_BPP: f64 = 0.04;
+/// Lowest video bitrate (kbit/s) we're willing to produce.
+const MIN_VIDEO_KBPS: f64 = 60.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitPlan {
+    pub video_kbps: u32,
+    /// per kept audio track
+    pub audio_kbps: Vec<u32>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    /// output resolution differs from the source
+    pub scaled: bool,
+    /// output frame rate differs from the source
+    pub fps_changed: bool,
+}
+
+impl FitPlan {
+    pub fn describe(&self) -> String {
+        let audio: u32 = self.audio_kbps.iter().sum();
+        let mut s = format!("video {}", kbps(self.video_kbps));
+        if !self.audio_kbps.is_empty() {
+            s.push_str(&format!(" · audio {}", kbps(audio)));
+        }
+        if self.width > 0 {
+            s.push_str(&format!(" · {}×{} @ {:.0}", self.width, self.height, self.fps));
+        }
+        s
+    }
+}
+
+fn kbps(k: u32) -> String {
+    if k >= 1000 { format!("{:.1} Mbit/s", k as f64 / 1000.0) } else { format!("{k} kbit/s") }
+}
+
+/// Usable bits after leaving room for MP4 overhead (headers, index; ~1-2% plus a fixed part).
+fn usable_bits(target_bytes: u64) -> f64 {
+    ((target_bytes as f64) * 0.975 - 40_000.0).max(0.0) * 8.0
+}
+
+/// AAC bitrate for one track given the overall budget (kbit/s).
+fn audio_kbps_for(total_kbps: f64, channels: u32) -> u32 {
+    let stereo = channels != 1;
+    match total_kbps {
+        t if t >= 2000.0 => if stereo { 160 } else { 96 },
+        t if t >= 1000.0 => if stereo { 128 } else { 80 },
+        t if t >= 500.0 => if stereo { 96 } else { 64 },
+        t if t >= 250.0 => if stereo { 64 } else { 48 },
+        _ => if stereo { 48 } else { 32 },
+    }
+}
+
+/// Lower the frame rate to `cap`, halving 59.94 -> 29.97 style rates instead of rounding.
+fn capped_fps(src: f64, cap: f64) -> f64 {
+    if src <= cap + 0.5 {
+        src
+    } else if (src / 2.0 - cap).abs() < 1.0 {
+        src / 2.0
+    } else {
+        cap
+    }
+}
+
+pub fn plan_fit(
+    info: &MediaInfo,
+    duration: f64,
+    target_bytes: u64,
+    audio_tracks: &[usize],
+    allow_downscale: bool,
+) -> Result<FitPlan, String> {
+    if duration <= 0.0 {
+        return Err("nothing marked".into());
+    }
+    let total_kbps = usable_bits(target_bytes) / duration / 1000.0;
+    let audio_kbps: Vec<u32> = audio_tracks
+        .iter()
+        .map(|&k| audio_kbps_for(total_kbps, info.audio.get(k).map(|a| a.channels).unwrap_or(2)))
+        .collect();
+    let audio_sum: f64 = audio_kbps.iter().map(|&a| a as f64).sum();
+
+    if !info.has_video() {
+        if audio_sum > total_kbps {
+            return Err(too_small(duration, audio_sum, target_bytes));
+        }
+        return Ok(FitPlan { video_kbps: 0, audio_kbps, width: 0, height: 0, fps: 0.0, scaled: false, fps_changed: false });
+    }
+    let video_kbps = total_kbps - audio_sum;
+    if video_kbps < MIN_VIDEO_KBPS {
+        return Err(too_small(duration, audio_sum + MIN_VIDEO_KBPS, target_bytes));
+    }
+
+    let (sw, sh) = (info.width.max(2), info.height.max(2));
+    let sfps = if info.fps > 0.0 { info.fps } else { 30.0 };
+    // (max height, max fps), best quality first
+    let ladder: [(u32, f64); 8] =
+        [(sh, sfps), (sh, 30.0), (720, 60.0), (720, 30.0), (540, 30.0), (480, 30.0), (360, 30.0), (240, 30.0)];
+    let mut choice = (sh, sfps);
+    if allow_downscale {
+        let mut last = choice;
+        for &(hcap, fcap) in &ladder {
+            let h = hcap.min(sh);
+            let f = capped_fps(sfps, fcap);
+            let w = sw as f64 * h as f64 / sh as f64;
+            last = (h, f);
+            if video_kbps * 1000.0 / (w * h as f64 * f) >= MIN_BPP {
+                break;
+            }
+        }
+        choice = last;
+    }
+    let (h, fps) = choice;
+    // keep aspect, even dimensions for yuv420p
+    let even = |x: f64| ((x / 2.0).round() as u32 * 2).max(2);
+    let width = if h == sh { sw } else { even(sw as f64 * h as f64 / sh as f64) };
+    let height = if h == sh { sh } else { even(h as f64) };
+    Ok(FitPlan {
+        video_kbps: video_kbps.floor() as u32,
+        audio_kbps,
+        width,
+        height,
+        fps,
+        scaled: height != sh,
+        fps_changed: (fps - sfps).abs() > 0.01,
+    })
+}
+
+fn too_small(duration: f64, kbps_needed: f64, target_bytes: u64) -> String {
+    let needed = (kbps_needed * 1000.0 * duration / 8.0 + 40_000.0) / 0.975;
+    format!(
+        "{:.1} MB is too small for {:.1}s; it needs at least ~{:.1} MB (or shorter sections)",
+        target_bytes as f64 / 1e6,
+        duration,
+        needed / 1e6
+    )
+}
+
+fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
+    let info = &job.info;
+    let total = job.sections.iter().map(Section::len).sum::<f64>();
+    let mut plan = plan_fit(info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale)?;
+    let _ = tx.send(Msg::Progress { frac: 0.0, stage: format!("plan: {}", plan.describe()) });
+    let has_v = info.has_video();
+    // pass 1 is cheaper than pass 2; a retry adds another pass 2
+    let mut r = Runner { tx, cancel, total_weight: total * if has_v { 2.0 } else { 1.0 }, done_weight: 0.0 };
+
+    let (inputs, mut graph) = trim_concat(job);
+    let mut vlabel = "[v]".to_string();
+    if has_v && (plan.fps_changed || plan.scaled) {
+        let mut chain = Vec::new();
+        if plan.fps_changed {
+            chain.push(format!("fps={:.6}", plan.fps));
+        }
+        if plan.scaled {
+            chain.push(format!("scale={}:{}:flags=lanczos", plan.width, plan.height));
+        }
+        graph.push_str(&format!(";[v]{}[vf]", chain.join(",")));
+        vlabel = "[vf]".into();
+    }
+    let passlog = p(&tmp.file("x264"));
+
+    let build = |plan: &FitPlan, pass: u8| -> Vec<String> {
+        let mut args = inputs.clone();
+        args.extend([s("-filter_complex"), graph.clone()]);
+        if has_v {
+            args.extend([
+                s("-map"), vlabel.clone(), s("-c:v"), s("libx264"), s("-preset"), job.preset.clone(),
+                s("-b:v"), format!("{}k", plan.video_kbps), s("-pix_fmt"), s("yuv420p"),
+                s("-pass"), pass.to_string(), s("-passlogfile"), passlog.clone(),
+            ]);
+            if !plan.fps_changed {
+                args.extend([s("-fps_mode"), s("passthrough")]);
+            }
+        }
+        for (j, &k) in job.audio_tracks.iter().enumerate() {
+            args.extend([s("-map"), format!("[a{j}]"), format!("-c:a:{j}"), s("aac"), format!("-b:a:{j}"), format!("{}k", plan.audio_kbps[j])]);
+            let t = &info.audio[k];
+            if let Some(title) = &t.title {
+                args.extend([format!("-metadata:s:a:{j}"), format!("title={title}")]);
+            }
+            if let Some(l) = &t.language {
+                args.extend([format!("-metadata:s:a:{j}"), format!("language={l}")]);
+            }
+        }
+        if pass == 1 {
+            args.extend([s("-f"), s("null"), s("-")]);
+        } else {
+            args.extend([s("-movflags"), s("+faststart"), p(&job.output)]);
+        }
+        args
+    };
+
+    if has_v {
+        r.ffmpeg("analysing (pass 1/2)", &build(&plan, 1), total, total * 0.8)?;
+        r.ffmpeg("encoding (pass 2/2)", &build(&plan, 2), total, total * 1.2)?;
+    } else {
+        // audio only: a single pass hits the bitrate closely
+        r.ffmpeg("encoding audio", &build(&plan, 2), total, total)?;
+    }
+
+    // two-pass usually lands within ~1-2%; if it overshot, shrink the video bitrate and redo pass 2
+    for attempt in 1..=2 {
+        let size = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
+        if size <= job.target_bytes || !has_v {
+            break;
+        }
+        let ratio = job.target_bytes as f64 / size as f64;
+        plan.video_kbps = ((plan.video_kbps as f64) * ratio * 0.97).floor().max(MIN_VIDEO_KBPS) as u32;
+        r.total_weight += total * 1.2;
+        r.ffmpeg(&format!("re-encoding smaller (try {attempt})"), &build(&plan, 2), total, total * 1.2)?;
+    }
+    let size = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
+    if size > job.target_bytes {
+        return Err(format!(
+            "could not get under {:.1} MB (got {:.2} MB); try a larger target or shorter sections",
+            job.target_bytes as f64 / 1e6,
+            size as f64 / 1e6
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::AudioTrack;
+
+    fn gsr() -> MediaInfo {
+        MediaInfo {
+            duration: 60.0,
+            vcodec: Some("h264".into()),
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            audio: vec![AudioTrack { codec: "opus".into(), channels: 2, ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn short_clip_keeps_full_quality() {
+        let p = plan_fit(&gsr(), 10.0, 10_000_000, &[0], true).unwrap();
+        assert_eq!((p.width, p.height, p.fps), (1920, 1080, 60.0));
+        assert!(p.video_kbps > 7000, "{p:?}");
+    }
+
+    #[test]
+    fn long_clip_steps_down() {
+        let p = plan_fit(&gsr(), 60.0, 10_000_000, &[0], true).unwrap();
+        assert!(p.height < 1080 || p.fps < 60.0, "{p:?}");
+        assert_eq!(p.width % 2, 0);
+        assert_eq!(p.height % 2, 0);
+        // budget respected
+        let bits = (p.video_kbps + p.audio_kbps.iter().sum::<u32>()) as f64 * 1000.0 * 60.0;
+        assert!(bits <= 10_000_000.0 * 8.0, "{p:?}");
+    }
+
+    #[test]
+    fn no_downscale_keeps_source() {
+        let p = plan_fit(&gsr(), 60.0, 10_000_000, &[0], false).unwrap();
+        assert_eq!((p.width, p.height, p.fps), (1920, 1080, 60.0));
+    }
+
+    #[test]
+    fn too_small_is_an_error() {
+        assert!(plan_fit(&gsr(), 600.0, 1_000_000, &[0], true).is_err());
+    }
+
+    #[test]
+    fn halves_ntsc_rates() {
+        assert!((capped_fps(59.94, 30.0) - 29.97).abs() < 0.01);
+        assert_eq!(capped_fps(60.0, 30.0), 30.0);
+        assert_eq!(capped_fps(25.0, 30.0), 25.0);
+    }
 }
