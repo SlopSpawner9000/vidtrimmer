@@ -58,6 +58,10 @@ pub struct App {
     show_settings: bool,
     drag: Option<Drag>,
     was_playing_before_scrub: bool,
+    /// Wayland file drops (winit only handles drops on X11/Windows/macOS)
+    drop_target: Option<crate::wayland_dnd::DropTarget>,
+    /// widths of the left / right control groups last frame, to decide on one or two rows
+    controls_width: (f32, f32),
     /// Per source audio track: include in the export?
     audio_keep: Vec<bool>,
     /// Audio track currently played back (index among audio tracks).
@@ -90,6 +94,8 @@ impl App {
             was_playing_before_scrub: false,
             audio_keep: Vec::new(),
             audio_listen: None,
+            drop_target: crate::wayland_dnd::start(cc),
+            controls_width: (0.0, 0.0),
         };
         if let Some(f) = file {
             app.open(&cc.egui_ctx, f);
@@ -492,69 +498,96 @@ impl App {
         }
     }
 
+    /// Controls row. When the window is too narrow for everything on one line, the export /
+    /// settings group moves to a second line instead of being drawn over the left group.
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (prev_left, prev_right) = self.controls_width;
+        let two_rows = prev_left + prev_right + 24.0 > ui.available_width();
+        let rtl = egui::Layout::right_to_left(egui::Align::Center);
+        let mut left_w = prev_left;
+        let mut right_w = prev_right;
         ui.horizontal(|ui| {
-            let loaded = self.player.as_ref().is_some_and(|p| p.loaded);
-            if ui.button("Open").on_hover_text("Ctrl+O").clicked() {
-                self.open_dialog(ctx);
+            left_w = ui.horizontal(|ui| self.controls_left(ui, ctx)).response.rect.width();
+            if !two_rows {
+                ui.with_layout(rtl, |ui| {
+                    right_w = ui.horizontal(|ui| self.controls_right(ui)).response.rect.width();
+                });
+            }
+        });
+        if two_rows {
+            ui.with_layout(rtl, |ui| {
+                right_w = ui.horizontal(|ui| self.controls_right(ui)).response.rect.width();
+            });
+        }
+        if (left_w, right_w) != self.controls_width {
+            self.controls_width = (left_w, right_w);
+            ctx.request_repaint();
+        }
+    }
+
+    fn controls_left(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let loaded = self.player.as_ref().is_some_and(|p| p.loaded);
+        if ui.button("Open").on_hover_text("Ctrl+O").clicked() {
+            self.open_dialog(ctx);
+        }
+        ui.separator();
+        ui.add_enabled_ui(loaded, |ui| {
+            if let Some(p) = self.player.as_mut() {
+                if ui.button("|<").on_hover_text("previous frame  ( , )").clicked() {
+                    p.frame_step(false);
+                }
+                let label = if p.paused { "Play" } else { "Pause" };
+                if ui.button(label).on_hover_text("play / pause  (Space)").clicked() {
+                    p.toggle_pause();
+                }
+                if ui.button(">|").on_hover_text("next frame  ( . )").clicked() {
+                    p.frame_step(true);
+                }
+                ui.monospace(format!("{} / {}", fmt_time(p.time), fmt_time(p.duration)));
             }
             ui.separator();
-            ui.add_enabled_ui(loaded, |ui| {
-                if let Some(p) = self.player.as_mut() {
-                    if ui.button("|<").on_hover_text("previous frame  ( , )").clicked() {
-                        p.frame_step(false);
-                    }
-                    let label = if p.paused { "Play" } else { "Pause" };
-                    if ui.button(label).on_hover_text("play / pause  (Space)").clicked() {
-                        p.toggle_pause();
-                    }
-                    if ui.button(">|").on_hover_text("next frame  ( . )").clicked() {
-                        p.frame_step(true);
-                    }
-                    ui.monospace(format!("{} / {}", fmt_time(p.time), fmt_time(p.duration)));
+            let t = self.player.as_ref().map(|p| p.time).unwrap_or(0.0);
+            if ui.button("In").on_hover_text("mark in  (I)").clicked() {
+                self.sections.mark_in(t);
+            }
+            if ui.button("Out").on_hover_text("mark out  (O)").clicked() && !self.sections.mark_out(t) {
+                self.set_status("section too short", C_ERR);
+            }
+            let can_del = self.sections.selected.is_some();
+            if ui.add_enabled(can_del, egui::Button::new("Remove")).on_hover_text("remove selected section  (Del)").clicked()
+                && let Some(i) = self.sections.selected {
+                    self.sections.remove(i);
                 }
-                ui.separator();
-                let t = self.player.as_ref().map(|p| p.time).unwrap_or(0.0);
-                if ui.button("In").on_hover_text("mark in  (I)").clicked() {
-                    self.sections.mark_in(t);
-                }
-                if ui.button("Out").on_hover_text("mark out  (O)").clicked() && !self.sections.mark_out(t) {
-                    self.set_status("section too short", C_ERR);
-                }
-                let can_del = self.sections.selected.is_some();
-                if ui.add_enabled(can_del, egui::Button::new("Remove")).on_hover_text("remove selected section  (Del)").clicked()
-                    && let Some(i) = self.sections.selected {
-                        self.sections.remove(i);
-                    }
-                if ui.add_enabled(!self.sections.is_empty(), egui::Button::new("Clear")).on_hover_text("remove all sections (undo with Ctrl+Z)").clicked() {
-                    self.sections.clear_sections();
-                }
-                ui.separator();
-                let n = self.sections.list().len();
-                ui.monospace(format!("{n} section{} · {}", if n == 1 { "" } else { "s" }, fmt_time(self.sections.total_len())));
-                ui.separator();
-                self.audio_menu(ui);
-            });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.selectable_label(self.show_settings, "Settings").clicked() {
-                    self.show_settings = !self.show_settings;
-                }
-                ui.separator();
-                if let Some(ex) = &self.exporting {
-                    if ui.button("Cancel").on_hover_text("Esc").clicked() {
-                        ex.cancel.store(true, Ordering::Relaxed);
-                    }
-                    ui.add(egui::ProgressBar::new(ex.frac).desired_width(180.0).text(format!("{} {:.0}%", ex.stage, ex.frac * 100.0)));
-                } else {
-                    let enabled = loaded && !self.sections.is_empty() && self.info.is_some();
-                    let btn = egui::Button::new(format!("Export ({})", self.settings.cut_mode.short()));
-                    if ui.add_enabled(enabled, btn).on_hover_text("join all sections into one file  (E)").clicked() {
-                        self.start_export();
-                    }
-                }
-            });
+            if ui.add_enabled(!self.sections.is_empty(), egui::Button::new("Clear")).on_hover_text("remove all sections (undo with Ctrl+Z)").clicked() {
+                self.sections.clear_sections();
+            }
+            ui.separator();
+            let n = self.sections.list().len();
+            ui.monospace(format!("{n} section{} · {}", if n == 1 { "" } else { "s" }, fmt_time(self.sections.total_len())));
+            ui.separator();
+            self.audio_menu(ui);
         });
+    }
+
+    /// Always laid out right-to-left, so items are listed from the right edge inwards.
+    fn controls_right(&mut self, ui: &mut egui::Ui) {
+        let loaded = self.player.as_ref().is_some_and(|p| p.loaded);
+        if ui.selectable_label(self.show_settings, "Settings").clicked() {
+            self.show_settings = !self.show_settings;
+        }
+        ui.separator();
+        if let Some(ex) = &self.exporting {
+            if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                ex.cancel.store(true, Ordering::Relaxed);
+            }
+            ui.add(egui::ProgressBar::new(ex.frac).desired_width(180.0).text(format!("{} {:.0}%", ex.stage, ex.frac * 100.0)));
+        } else {
+            let enabled = loaded && !self.sections.is_empty() && self.info.is_some();
+            let btn = egui::Button::new(format!("Export ({})", self.settings.cut_mode.short()));
+            if ui.add_enabled(enabled, btn).on_hover_text("join all sections into one file  (E)").clicked() {
+                self.start_export();
+            }
+        }
     }
 
     fn audio_menu(&mut self, ui: &mut egui::Ui) {
@@ -702,10 +735,17 @@ impl eframe::App for App {
         }
         self.poll_background();
 
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        let mut dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if let Some(dt) = &self.drop_target {
+            while let Some(p) = dt.poll() {
+                dropped.push(p);
+            }
+        }
         if let Some(p) = dropped.into_iter().next() {
             self.open(&ctx, p);
         }
+        let drag_hover = self.drop_target.as_ref().is_some_and(|d| d.hovering())
+            || ctx.input(|i| !i.raw.hovered_files.is_empty());
         self.handle_keys(&ctx);
 
         egui::Panel::bottom("status")
@@ -735,9 +775,15 @@ impl eframe::App for App {
                     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, err, egui::FontId::proportional(16.0), C_ERR);
                 }
                 (Some(p), None) if self.file.is_some() => p.paint(ui, rect),
+                _ if drag_hover => {}
                 _ => {
                     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "drop a video here  ·  Ctrl+O to open", egui::FontId::proportional(18.0), Color32::from_gray(110));
                 }
+            }
+            if drag_hover {
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(170));
+                ui.painter().rect_stroke(rect.shrink(12.0), 6.0, Stroke::new(3.0, C_SECTION_SEL), egui::StrokeKind::Inside);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "drop to open", egui::FontId::proportional(28.0), Color32::WHITE);
             }
             // clicking the video toggles playback
             let resp = ui.allocate_rect(rect, Sense::click());

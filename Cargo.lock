@@ -2419,9 +2419,12 @@ dependencies = [
  "dirs",
  "eframe",
  "libmpv2",
+ "raw-window-handle",
  "rfd",
  "serde",
  "toml",
+ "wayland-backend",
+ "wayland-client",
 ]
 
 [[package]]

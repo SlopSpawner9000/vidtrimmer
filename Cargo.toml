@@ -11,3 +11,9 @@ libmpv2 = "7.0.1"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.1"
+
+# winit has no Wayland drag & drop; we listen for drops on the window's Wayland connection ourselves
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+raw-window-handle = "0.6"

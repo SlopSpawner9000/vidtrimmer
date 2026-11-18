@@ -8,6 +8,24 @@ mod probe;
 mod sections;
 mod settings;
 mod sys;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod wayland_dnd;
+/// Elsewhere winit delivers dropped files itself.
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+mod wayland_dnd {
+    pub struct DropTarget;
+    impl DropTarget {
+        pub fn poll(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        pub fn hovering(&self) -> bool {
+            false
+        }
+    }
+    pub fn start(_: &eframe::CreationContext<'_>) -> Option<DropTarget> {
+        None
+    }
+}
 
 use std::path::PathBuf;
 
