@@ -158,6 +158,28 @@ pub fn keyframes(path: &Path, start_time: f64) -> Result<Vec<f64>, String> {
     Ok(kfs)
 }
 
+/// Frames per second that actually change. Games recorded at a fixed 60 fps but rendering at
+/// 10-40 fps produce runs of identical frames; ffmpeg's mpdecimate drops those, and we count
+/// what's left.
+pub fn unique_fps(path: &Path, duration: f64) -> Result<f64, String> {
+    if duration <= 0.0 {
+        return Err("unknown duration".into());
+    }
+    let out = sys::command("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-nostats", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", "mpdecimate", "-f", "null", "-", "-progress", "pipe:1"])
+        .output()
+        .map_err(|e| format!("could not run ffmpeg: {e}"))?;
+    let frames = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix("frame="))
+        .filter_map(|v| v.trim().parse::<f64>().ok())
+        .next_back()
+        .ok_or("could not count frames")?;
+    Ok(frames / duration)
+}
+
 /// Last keyframe at or before `t` (fast-mode start snapping).
 pub fn kf_at_or_before(kfs: &[f64], t: f64) -> f64 {
     let i = kfs.partition_point(|&k| k <= t + 1e-4);

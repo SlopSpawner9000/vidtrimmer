@@ -52,6 +52,8 @@ pub struct Settings {
     pub target_mb: f64,
     /// Fit-size mode: lower resolution / frame rate when the bitrate would be too low.
     pub allow_downscale: bool,
+    /// Fit-size mode: drop repeated frames (variable frame rate output).
+    pub drop_duplicates: bool,
     pub hwdec: bool,
     pub volume: f64,
 }
@@ -67,6 +69,7 @@ impl Default for Settings {
             copy_to_clipboard: false,
             target_mb: 10.0,
             allow_downscale: true,
+            drop_duplicates: true,
             hwdec: true,
             volume: 70.0,
         }

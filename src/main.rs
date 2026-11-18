@@ -33,7 +33,8 @@ const USAGE: &str = "\
 usage:
   vidtrimmer [FILE]                     open the editor
   vidtrimmer --export FILE --sections A-B[,C-D...] [--mode fast|smart|accurate|fit]
-             [--target-mb N] [--no-downscale] [--audio all|none|1,2...] [--out PATH]
+             [--target-mb N] [--no-downscale] [--keep-duplicates]
+             [--audio all|none|1,2...] [--out PATH]
                                         export without the GUI (times in seconds,
                                         audio tracks numbered from 1)";
 
@@ -96,6 +97,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
     let mut audio = None;
     let mut target_mb = None;
     let mut no_downscale = false;
+    let mut keep_duplicates = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -108,6 +110,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
                 target_mb = Some(v.parse::<f64>().map_err(|_| format!("bad --target-mb {v}"))?);
             }
             "--no-downscale" => no_downscale = true,
+            "--keep-duplicates" => keep_duplicates = true,
             s if !s.starts_with("--") && file.is_none() => file = Some(PathBuf::from(s)),
             s => return Err(format!("unknown argument {s}")),
         }
@@ -158,6 +161,8 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
         audio_tracks,
         target_bytes: (target_mb.unwrap_or(settings.target_mb) * 1e6) as u64,
         allow_downscale: settings.allow_downscale && !no_downscale,
+        unique_fps: None,
+        drop_duplicates: settings.drop_duplicates && !keep_duplicates,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

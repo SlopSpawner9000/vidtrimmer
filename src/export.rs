@@ -34,6 +34,10 @@ pub struct Job {
     pub target_bytes: u64,
     /// Fit-size mode: allow lowering resolution / frame rate.
     pub allow_downscale: bool,
+    /// Measured frames per second that actually change; probed on demand when needed.
+    pub unique_fps: Option<f64>,
+    /// Fit-size mode: drop repeated frames.
+    pub drop_duplicates: bool,
 }
 
 /// `-c:a:N <codec> -b:a:N <rate>` for output audio stream `out_idx`.
@@ -312,6 +316,10 @@ fn run_inner(job: &mut Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(),
         let _ = tx.send(Msg::Progress { frac: 0.0, stage: "reading keyframes".into() });
         job.keyframes = Some(probe::keyframes(&job.input, job.info.start_time)?);
     }
+    if mode == CutMode::FitSize && job.drop_duplicates && job.info.has_video() && job.unique_fps.is_none() {
+        let _ = tx.send(Msg::Progress { frac: 0.0, stage: "counting unique frames".into() });
+        job.unique_fps = probe::unique_fps(&job.input, job.info.duration).ok();
+    }
     let tmp = TempDir::new()?;
     match mode {
         CutMode::Fast => fast(job, &tmp, tx, cancel),
@@ -566,7 +574,14 @@ pub struct FitPlan {
     pub scaled: bool,
     /// output frame rate differs from the source
     pub fps_changed: bool,
+    /// drop repeated frames (variable frame rate output)
+    pub dedupe: bool,
+    /// frames per second that actually get encoded
+    pub effective_fps: f64,
 }
+
+/// Count a source as having repeated frames when at least this share of frames are duplicates.
+const DEDUPE_MIN_SHARE: f64 = 0.10;
 
 impl FitPlan {
     pub fn describe(&self) -> String {
@@ -577,6 +592,9 @@ impl FitPlan {
         }
         if self.width > 0 {
             s.push_str(&format!(" · {}×{} @ {:.0}", self.width, self.height, self.fps));
+            if self.dedupe {
+                s.push_str(&format!(" (≈{:.0} unique)", self.effective_fps));
+            }
         }
         s
     }
@@ -620,6 +638,8 @@ pub fn plan_fit(
     target_bytes: u64,
     audio_tracks: &[usize],
     allow_downscale: bool,
+    // Some(unique fps) to drop repeated frames, None to keep every frame
+    unique_fps: Option<f64>,
 ) -> Result<FitPlan, String> {
     if duration <= 0.0 {
         return Err("nothing marked".into());
@@ -635,7 +655,17 @@ pub fn plan_fit(
         if audio_sum > total_kbps {
             return Err(too_small(duration, audio_sum, target_bytes));
         }
-        return Ok(FitPlan { video_kbps: 0, audio_kbps, width: 0, height: 0, fps: 0.0, scaled: false, fps_changed: false });
+        return Ok(FitPlan {
+            video_kbps: 0,
+            audio_kbps,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            scaled: false,
+            fps_changed: false,
+            dedupe: false,
+            effective_fps: 0.0,
+        });
     }
     let video_kbps = total_kbps - audio_sum;
     if video_kbps < MIN_VIDEO_KBPS {
@@ -644,6 +674,12 @@ pub fn plan_fit(
 
     let (sw, sh) = (info.width.max(2), info.height.max(2));
     let sfps = if info.fps > 0.0 { info.fps } else { 30.0 };
+    let dedupe = unique_fps.is_some_and(|u| u > 0.0 && u < sfps * (1.0 - DEDUPE_MIN_SHARE));
+    // frames actually encoded per second at a given output frame rate
+    let effective = |out_fps: f64| match unique_fps {
+        Some(u) if dedupe => u.min(out_fps),
+        _ => out_fps,
+    };
     // (max height, max fps), best quality first
     let ladder: [(u32, f64); 8] =
         [(sh, sfps), (sh, 30.0), (720, 60.0), (720, 30.0), (540, 30.0), (480, 30.0), (360, 30.0), (240, 30.0)];
@@ -655,7 +691,7 @@ pub fn plan_fit(
             let f = capped_fps(sfps, fcap);
             let w = sw as f64 * h as f64 / sh as f64;
             last = (h, f);
-            if video_kbps * 1000.0 / (w * h as f64 * f) >= MIN_BPP {
+            if video_kbps * 1000.0 / (w * h as f64 * effective(f)) >= MIN_BPP {
                 break;
             }
         }
@@ -674,6 +710,8 @@ pub fn plan_fit(
         fps,
         scaled: height != sh,
         fps_changed: (fps - sfps).abs() > 0.01,
+        dedupe,
+        effective_fps: effective(fps),
     })
 }
 
@@ -690,7 +728,8 @@ fn too_small(duration: f64, kbps_needed: f64, target_bytes: u64) -> String {
 fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
     let info = &job.info;
     let total = job.sections.iter().map(Section::len).sum::<f64>();
-    let mut plan = plan_fit(info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale)?;
+    let unique = if job.drop_duplicates { job.unique_fps } else { None };
+    let mut plan = plan_fit(info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale, unique)?;
     let _ = tx.send(Msg::Progress { frac: 0.0, stage: format!("plan: {}", plan.describe()) });
     let has_v = info.has_video();
     // pass 1 is cheaper than pass 2; a retry adds another pass 2
@@ -698,10 +737,15 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
 
     let (inputs, mut graph) = trim_concat(job);
     let mut vlabel = "[v]".to_string();
-    if has_v && (plan.fps_changed || plan.scaled) {
+    if has_v && (plan.fps_changed || plan.scaled || plan.dedupe) {
         let mut chain = Vec::new();
         if plan.fps_changed {
             chain.push(format!("fps={:.6}", plan.fps));
+        }
+        if plan.dedupe {
+            // drop runs of repeated frames, but keep ~8 fps in fully static scenes
+            let max = (plan.fps / 8.0).round().max(2.0) as u32;
+            chain.push(format!("mpdecimate=max={max}"));
         }
         if plan.scaled {
             chain.push(format!("scale={}:{}:flags=lanczos", plan.width, plan.height));
@@ -720,7 +764,8 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
                 s("-b:v"), format!("{}k", plan.video_kbps), s("-pix_fmt"), s("yuv420p"),
                 s("-pass"), pass.to_string(), s("-passlogfile"), passlog.clone(),
             ]);
-            if !plan.fps_changed {
+            if !plan.fps_changed || plan.dedupe {
+                // keep source timestamps (variable frame rate when duplicates were dropped)
                 args.extend([s("-fps_mode"), s("passthrough")]);
             }
         }
@@ -791,14 +836,14 @@ mod tests {
 
     #[test]
     fn short_clip_keeps_full_quality() {
-        let p = plan_fit(&gsr(), 10.0, 10_000_000, &[0], true).unwrap();
+        let p = plan_fit(&gsr(), 10.0, 10_000_000, &[0], true, None).unwrap();
         assert_eq!((p.width, p.height, p.fps), (1920, 1080, 60.0));
         assert!(p.video_kbps > 7000, "{p:?}");
     }
 
     #[test]
     fn long_clip_steps_down() {
-        let p = plan_fit(&gsr(), 60.0, 10_000_000, &[0], true).unwrap();
+        let p = plan_fit(&gsr(), 60.0, 10_000_000, &[0], true, None).unwrap();
         assert!(p.height < 1080 || p.fps < 60.0, "{p:?}");
         assert_eq!(p.width % 2, 0);
         assert_eq!(p.height % 2, 0);
@@ -809,13 +854,29 @@ mod tests {
 
     #[test]
     fn no_downscale_keeps_source() {
-        let p = plan_fit(&gsr(), 60.0, 10_000_000, &[0], false).unwrap();
+        let p = plan_fit(&gsr(), 60.0, 10_000_000, &[0], false, None).unwrap();
         assert_eq!((p.width, p.height, p.fps), (1920, 1080, 60.0));
     }
 
     #[test]
     fn too_small_is_an_error() {
-        assert!(plan_fit(&gsr(), 600.0, 1_000_000, &[0], true).is_err());
+        assert!(plan_fit(&gsr(), 600.0, 1_000_000, &[0], true, None).is_err());
+    }
+
+    #[test]
+    fn duplicates_buy_resolution() {
+        // 30s into 10 MB: without dedupe this has to step down; at ~20 unique fps it doesn't need to as much
+        let plain = plan_fit(&gsr(), 30.0, 10_000_000, &[0], true, None).unwrap();
+        let dedup = plan_fit(&gsr(), 30.0, 10_000_000, &[0], true, Some(20.0)).unwrap();
+        assert!(dedup.dedupe);
+        assert!(dedup.height * dedup.width >= plain.height * plain.width, "{plain:?} vs {dedup:?}");
+        assert!(dedup.effective_fps <= 20.0);
+    }
+
+    #[test]
+    fn nearly_all_unique_is_not_deduped() {
+        let p = plan_fit(&gsr(), 10.0, 10_000_000, &[0], true, Some(59.2)).unwrap();
+        assert!(!p.dedupe);
     }
 
     #[test]

@@ -26,6 +26,7 @@ const C_ERR: Color32 = Color32::from_rgb(235, 100, 90);
 enum Loaded {
     Info(u64, Result<MediaInfo, String>),
     Keyframes(u64, Vec<f64>),
+    UniqueFps(u64, f64),
 }
 
 struct Exporting {
@@ -50,6 +51,8 @@ pub struct App {
     file: Option<PathBuf>,
     info: Option<MediaInfo>,
     keyframes: Option<Vec<f64>>,
+    /// frames per second that actually change (see probe::unique_fps); measured after loading
+    unique_fps: Option<f64>,
     load_gen: u64,
     load_rx: Option<Receiver<Loaded>>,
     exporting: Option<Exporting>,
@@ -84,6 +87,7 @@ impl App {
             file: None,
             info: None,
             keyframes: None,
+            unique_fps: None,
             load_gen: 0,
             load_rx: None,
             exporting: None,
@@ -127,6 +131,7 @@ impl App {
         self.sections.clear_all();
         self.info = None;
         self.keyframes = None;
+        self.unique_fps = None;
         self.audio_keep.clear();
         self.audio_listen = None;
         self.load_gen += 1;
@@ -138,11 +143,18 @@ impl App {
         std::thread::spawn(move || {
             let info = probe::probe(&p);
             let start = info.as_ref().map(|i| i.start_time).unwrap_or(0.0);
+            let info_duration = info.as_ref().map(|i| i.duration).unwrap_or(0.0);
             let has_video = info.as_ref().map(|i| i.has_video()).unwrap_or(false);
             let _ = tx.send(Loaded::Info(generation, info));
             ctx2.request_repaint();
             if has_video && let Ok(k) = probe::keyframes(&p, start) {
                 let _ = tx.send(Loaded::Keyframes(generation, k));
+                ctx2.request_repaint();
+            }
+            // decodes the whole video (~5s per minute of 1080p), so it goes last
+            let duration = info_duration;
+            if has_video && let Ok(f) = probe::unique_fps(&p, duration) {
+                let _ = tx.send(Loaded::UniqueFps(generation, f));
                 ctx2.request_repaint();
             }
         });
@@ -181,6 +193,7 @@ impl App {
                         }
                     },
                     Loaded::Keyframes(g, k) if g == self.load_gen => self.keyframes = Some(k),
+                    Loaded::UniqueFps(g, f) if g == self.load_gen => self.unique_fps = Some(f),
                     _ => {}
                 }
             }
@@ -239,6 +252,8 @@ impl App {
             preset: self.settings.preset.clone(),
             info,
             keyframes: self.keyframes.clone(),
+            unique_fps: self.unique_fps,
+            drop_duplicates: self.settings.drop_duplicates,
             audio_tracks: self.kept_audio(),
             target_bytes: (self.settings.target_mb * 1e6) as u64,
             allow_downscale: self.settings.allow_downscale,
@@ -658,6 +673,18 @@ impl App {
         });
         ui.checkbox(&mut self.settings.allow_downscale, "Lower resolution / frame rate if needed")
             .on_hover_text("When the bitrate would be too low for the source resolution, step down (e.g. 1080p60 → 720p30) for a cleaner picture");
+        ui.checkbox(&mut self.settings.drop_duplicates, "Drop repeated frames")
+            .on_hover_text("Games that render below the recording frame rate leave runs of identical frames. Dropping them (variable frame rate output) puts the bitrate into the frames that change.");
+        if let Some(info) = &self.info
+            && info.has_video()
+        {
+            let line = match self.unique_fps {
+                None => "This file: counting unique frames…".to_string(),
+                Some(u) if u < info.fps * 0.9 => format!("This file: ~{u:.0} unique fps of {:.0}", info.fps),
+                Some(_) => "This file: no repeated frames to drop".to_string(),
+            };
+            ui.label(egui::RichText::new(line).weak());
+        }
         // live preview of what the export will do
         let plan = match &self.info {
             Some(info) if !self.sections.is_empty() => Some(export::plan_fit(
@@ -666,6 +693,7 @@ impl App {
                 (self.settings.target_mb * 1e6) as u64,
                 &self.kept_audio(),
                 self.settings.allow_downscale,
+                if self.settings.drop_duplicates { self.unique_fps } else { None },
             )),
             _ => None,
         };
