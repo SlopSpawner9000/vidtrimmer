@@ -899,13 +899,14 @@ fn fmt_ruler(t: f64, step: f64) -> String {
     if step < 1.0 { format!("{m}:{s:04.1}") } else { format!("{m}:{:02}", s.round() as u64) }
 }
 
+/// Decimal units (1 MB = 1,000,000 bytes), matching the fit-size target.
 fn human_size(b: u64) -> String {
     let b = b as f64;
-    if b >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.2} GB", b / 1024.0 / 1024.0 / 1024.0)
-    } else if b >= 1024.0 * 1024.0 {
-        format!("{:.1} MB", b / 1024.0 / 1024.0)
+    if b >= 1e9 {
+        format!("{:.2} GB", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.2} MB", b / 1e6)
     } else {
-        format!("{:.0} KB", b / 1024.0)
+        format!("{:.0} KB", b / 1e3)
     }
 }
