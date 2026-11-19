@@ -1,5 +1,6 @@
 //! Export: join all marked sections into one file with ffmpeg.
 
+use crate::effects::Effects;
 use crate::probe::{self, MediaInfo};
 use crate::sections::Section;
 use crate::settings::{CutMode, Settings};
@@ -38,6 +39,8 @@ pub struct Job {
     pub unique_fps: Option<f64>,
     /// Fit-size mode: drop repeated frames.
     pub drop_duplicates: bool,
+    /// Boxes, blurs and crop over the whole export.
+    pub effects: Effects,
 }
 
 /// `-c:a:N <codec> -b:a:N <rate>` for output audio stream `out_idx`.
@@ -57,14 +60,14 @@ fn audio_stream_args(info: &MediaInfo, src_idx: usize, out_idx: usize, ext: &str
 }
 
 /// Pick a free output path: `<dir>/<stem><suffix>.<ext>`, then `<suffix>2`, `<suffix>3`, ...
-pub fn output_path(input: &Path, settings: &Settings, mode: CutMode, info: &MediaInfo) -> PathBuf {
+pub fn output_path(input: &Path, settings: &Settings, mode: CutMode, info: &MediaInfo, effects: &Effects) -> PathBuf {
     let dir = if settings.output_dir.trim().is_empty() {
         input.parent().map(Path::to_path_buf).unwrap_or_default()
     } else {
         PathBuf::from(settings.output_dir.trim())
     };
     let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("clip".into());
-    let ext = output_ext(input, effective_mode(mode, info));
+    let ext = output_ext(input, effective_mode(mode, info, effects));
     let suffix = if settings.suffix.is_empty() { "_cut" } else { settings.suffix.as_str() };
     for n in 1.. {
         let name = if n == 1 {
@@ -109,11 +112,27 @@ fn smart_encoder(info: &MediaInfo) -> Option<(&'static str, &'static str)> {
     }
 }
 
-pub fn effective_mode(mode: CutMode, info: &MediaInfo) -> CutMode {
+/// The mode an export will actually run in. Effects change every frame (they apply to the whole
+/// video), so fast/smart can't copy anything and re-encode everything instead.
+pub fn effective_mode(mode: CutMode, info: &MediaInfo, effects: &Effects) -> CutMode {
     match mode {
+        CutMode::Fast | CutMode::Smart if info.has_video() && !effects.is_empty() => CutMode::Accurate,
         CutMode::Smart if info.has_video() && smart_encoder(info).is_none() => CutMode::Accurate,
         m => m,
     }
+}
+
+/// Media info as the encoder sees it after effects (crop changes the frame size).
+pub fn info_after_effects(info: &MediaInfo, effects: &Effects) -> MediaInfo {
+    let (w, h) = effects.output_size(info.width, info.height);
+    let mut out = info.clone();
+    if (w, h) != (info.width, info.height) && info.width > 0 && info.height > 0 {
+        // the source bitrate cap scales with the remaining area
+        out.video_kbps = info.video_kbps * (w as f64 * h as f64) / (info.width as f64 * info.height as f64);
+        out.width = w;
+        out.height = h;
+    }
+    out
 }
 
 fn has_encoder(name: &str) -> bool {
@@ -311,7 +330,7 @@ fn run_inner(job: &mut Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(),
     if !job.info.has_video() && job.audio_tracks.is_empty() {
         return Err("nothing to export: no video and all audio tracks removed".into());
     }
-    let mode = effective_mode(job.mode, &job.info);
+    let mode = effective_mode(job.mode, &job.info, &job.effects);
     if matches!(mode, CutMode::Fast | CutMode::Smart) && job.info.has_video() && job.keyframes.is_none() {
         let _ = tx.send(Msg::Progress { frac: 0.0, stage: "reading keyframes".into() });
         job.keyframes = Some(probe::keyframes(&job.input, job.info.start_time)?);
@@ -518,11 +537,16 @@ fn trim_concat(job: &Job) -> (Vec<String>, String) {
         }
     }
     graph.push_str(&format!("concat=n={n}:v={v}:a={naudio}"));
+    let fx = if v == 1 { job.effects.graph("vjoin", "v", info.width, info.height, true) } else { None };
     if v == 1 {
-        graph.push_str("[v]");
+        graph.push_str(if fx.is_some() { "[vjoin]" } else { "[v]" });
     }
     for j in 0..naudio {
         graph.push_str(&format!("[a{j}]"));
+    }
+    if let Some(fx) = fx {
+        graph.push(';');
+        graph.push_str(&fx);
     }
     (args, graph)
 }
@@ -741,7 +765,8 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
     let info = &job.info;
     let total = job.sections.iter().map(Section::len).sum::<f64>();
     let unique = if job.drop_duplicates { job.unique_fps } else { None };
-    let mut plan = plan_fit(info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale, unique)?;
+    let plan_info = info_after_effects(info, &job.effects);
+    let mut plan = plan_fit(&plan_info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale, unique)?;
     let _ = tx.send(Msg::Progress { frac: 0.0, stage: format!("plan: {}", plan.describe()) });
     let has_v = info.has_video();
     // pass 1 is cheaper than pass 2; a retry adds another pass 2
@@ -755,7 +780,7 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
             chain.push(format!("fps={:.6}", plan.fps));
         }
         if plan.dedupe {
-            // drop runs of repeated frames, but keep ~8 fps in fully static scenes
+            // drop runs of repeated frames, but keep ~6-7 fps in fully static scenes
             let max = (plan.fps / 8.0).round().max(2.0) as u32;
             chain.push(format!("mpdecimate=max={max}"));
         }

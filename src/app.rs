@@ -63,6 +63,9 @@ pub struct App {
     was_playing_before_scrub: bool,
     /// Wayland file drops (winit only handles drops on X11/Windows/macOS)
     drop_target: Option<crate::wayland_dnd::DropTarget>,
+    /// boxes / blurs / crop for the current file
+    effects: crate::effects::Effects,
+    fx: crate::fx_ui::FxEditor,
     /// widths of the left / right control groups last frame, to decide on one or two rows
     controls_width: (f32, f32),
     /// Per source audio track: include in the export?
@@ -100,6 +103,8 @@ impl App {
             audio_listen: None,
             drop_target: crate::wayland_dnd::start(cc),
             controls_width: (0.0, 0.0),
+            effects: crate::effects::Effects::default(),
+            fx: crate::fx_ui::FxEditor::default(),
         };
         if let Some(f) = file {
             app.open(&cc.egui_ctx, f);
@@ -132,6 +137,8 @@ impl App {
         self.info = None;
         self.keyframes = None;
         self.unique_fps = None;
+        self.effects = crate::effects::Effects::default();
+        self.fx.reset();
         self.audio_keep.clear();
         self.audio_listen = None;
         self.load_gen += 1;
@@ -242,7 +249,7 @@ impl App {
             self.set_status("mark at least one section first (I = in, O = out)", C_ERR);
             return;
         }
-        let output = export::output_path(&file, &self.settings, self.settings.cut_mode, &info);
+        let output = export::output_path(&file, &self.settings, self.settings.cut_mode, &info, &self.effects);
         let job = Job {
             input: file,
             output: output.clone(),
@@ -254,6 +261,7 @@ impl App {
             keyframes: self.keyframes.clone(),
             unique_fps: self.unique_fps,
             drop_duplicates: self.settings.drop_duplicates,
+            effects: self.effects.clone(),
             audio_tracks: self.kept_audio(),
             target_bytes: (self.settings.target_mb * 1e6) as u64,
             allow_downscale: self.settings.allow_downscale,
@@ -302,6 +310,8 @@ impl App {
         if pressed(Key::Escape) {
             if let Some(ex) = &self.exporting {
                 ex.cancel.store(true, Ordering::Relaxed);
+            } else if self.fx.escape() {
+                // deselected a region / left the effect tool
             } else if self.sections.pending_in.is_some() {
                 self.sections.checkpoint();
                 self.sections.pending_in = None;
@@ -351,7 +361,11 @@ impl App {
                 self.set_status("section too short", C_ERR);
             }
         }
-        if (pressed(Key::Delete) || pressed(Key::Backspace))
+        let delete = pressed(Key::Delete) || pressed(Key::Backspace);
+        if delete && self.fx.tool.is_some() && self.fx.sel.is_some() {
+            self.fx.delete_selected(&mut self.effects);
+            self.set_status("effect removed", Color32::GRAY);
+        } else if delete
             && let Some(i) = self.sections.selected.or_else(|| self.sections.index_at(t)) {
                 self.sections.remove(i);
                 self.set_status("section removed", Color32::GRAY);
@@ -395,7 +409,10 @@ impl App {
             }
 
         // sections
-        let fast = self.settings.cut_mode == CutMode::Fast;
+        let fast = self
+            .info
+            .as_ref()
+            .is_some_and(|i| export::effective_mode(self.settings.cut_mode, i, &self.effects) == CutMode::Fast);
         for (i, s) in self.sections.list().iter().enumerate() {
             if fast && let Some(kfs) = &self.keyframes {
                 let snapped = probe::kf_at_or_before(kfs, s.start);
@@ -600,8 +617,13 @@ impl App {
             ui.add(egui::ProgressBar::new(ex.frac).desired_width(180.0).text(format!("{} {:.0}%", ex.stage, ex.frac * 100.0)));
         } else {
             let enabled = loaded && !self.sections.is_empty() && self.info.is_some();
-            let label = match self.settings.cut_mode {
+            let mode = self.settings.cut_mode;
+            let forced = self.info.as_ref().is_some_and(|i| {
+                matches!(mode, CutMode::Fast | CutMode::Smart) && export::effective_mode(mode, i, &self.effects) != mode
+            }) && !self.effects.is_empty();
+            let label = match mode {
                 CutMode::FitSize => format!("Export (≤ {} MB)", fmt_mb(self.settings.target_mb)),
+                m if forced => format!("Export ({} → re-encode)", m.short()),
                 m => format!("Export ({})", m.short()),
             };
             let btn = egui::Button::new(label);
@@ -688,7 +710,7 @@ impl App {
         // live preview of what the export will do
         let plan = match &self.info {
             Some(info) if !self.sections.is_empty() => Some(export::plan_fit(
-                info,
+                &export::info_after_effects(info, &self.effects),
                 self.sections.total_len(),
                 (self.settings.target_mb * 1e6) as u64,
                 &self.kept_audio(),
@@ -744,7 +766,7 @@ impl App {
         }
         if let Some(info) = &self.info
             && self.settings.cut_mode == CutMode::Smart
-            && export::effective_mode(CutMode::Smart, info) != CutMode::Smart
+            && export::effective_mode(CutMode::Smart, info, &crate::effects::Effects::default()) != CutMode::Smart
         {
             ui.colored_label(C_ERR, egui::RichText::new("Smart mode isn't supported for this codec; will use Accurate."));
         }
@@ -778,7 +800,7 @@ impl App {
         ui.add_space(8.0);
         ui.label("Playback");
         if ui.checkbox(&mut self.settings.hwdec, "Hardware decoding").changed()
-            && let Some(p) = &self.player {
+            && let Some(p) = self.player.as_mut() {
                 p.set_hwdec(self.settings.hwdec);
             }
         if ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=100.0).text("volume")).changed()
@@ -849,6 +871,9 @@ impl eframe::App for App {
             self.timeline(ui);
             ui.add_space(2.0);
             self.controls(ui, &ctx);
+            let has_video = self.info.as_ref().is_some_and(|i| i.has_video());
+            let (w, h) = self.info.as_ref().map(|i| (i.width, i.height)).unwrap_or((0, 0));
+            self.fx.row(ui, &mut self.effects, has_video && self.player.as_ref().is_some_and(|p| p.loaded), w, h);
             ui.add_space(2.0);
         });
         if self.show_settings {
@@ -874,12 +899,29 @@ impl eframe::App for App {
                 ui.painter().rect_stroke(rect.shrink(12.0), 6.0, Stroke::new(3.0, C_SECTION_SEL), egui::StrokeKind::Inside);
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "drop to open", egui::FontId::proportional(28.0), Color32::WHITE);
             }
+            // effects overlay; while an effect tool is active the pointer edits regions instead
+            let mut used = false;
+            if !drag_hover
+                && self.file.is_some()
+                && let Some(info) = self.info.as_ref().filter(|i| i.has_video())
+            {
+                let (w, h) = (info.width, info.height);
+                used = self.fx.overlay(ui, rect, &mut self.effects, w, h);
+            }
             // clicking the video toggles playback
-            let resp = ui.allocate_rect(rect, Sense::click());
-            if resp.clicked() && let Some(p) = self.player.as_mut() && p.loaded {
-                p.toggle_pause();
+            if !used {
+                let resp = ui.allocate_rect(rect, Sense::click());
+                if resp.clicked() && let Some(p) = self.player.as_mut() && p.loaded {
+                    p.toggle_pause();
+                }
             }
         });
+        if let (Some(p), Some(info)) = (self.player.as_mut(), self.info.as_ref())
+            && p.loaded
+            && info.has_video()
+        {
+            self.fx.sync_preview(p, &self.effects, info.width, info.height);
+        }
 
         let playing = self.player.as_ref().is_some_and(|p| !p.paused);
         if playing || self.exporting.is_some() || self.load_rx.is_some() && self.keyframes.is_none() {

@@ -46,6 +46,10 @@ pub struct Player {
     /// Last requested seek. mpv keeps reporting the old time-pos for a few frames after a seek,
     /// so until it arrives we report the target; otherwise quick key presses stack on stale times.
     seek_target: Option<(f64, Instant)>,
+    /// user's hardware decoding choice
+    hwdec: bool,
+    /// a video filter is active (needs decoded frames in system memory)
+    filtering: bool,
 }
 
 impl Player {
@@ -92,6 +96,8 @@ impl Player {
             loaded: false,
             fps: 0.0,
             seek_target: None,
+            hwdec,
+            filtering: false,
         })
     }
 
@@ -186,8 +192,36 @@ impl Player {
         };
     }
 
-    pub fn set_hwdec(&self, on: bool) {
-        let _ = self.mpv.set_property("hwdec", if on { "auto-safe" } else { "no" });
+    /// Apply an ffmpeg filter graph (with `[in]` / `[out]` labels) to playback, or clear it.
+    pub fn set_video_filter(&mut self, graph: Option<&str>) {
+        let vf = match graph {
+            // %N% length-prefix quoting so the graph's own [ ] , : = need no escaping
+            Some(g) => format!("lavfi=graph=%{}%{}", g.len(), g),
+            None => String::new(),
+        };
+        // ffmpeg filters can't run on frames that stay on the GPU: use the copy-back decoder modes
+        self.filtering = graph.is_some();
+        self.apply_hwdec();
+        let _ = self.mpv.set_property("vf", vf);
+        // while paused mpv keeps showing the old frame; re-seek to redraw it through the new filter
+        if self.paused && self.loaded {
+            let t = self.time;
+            let _ = self.mpv.command("seek", &[&format!("{t:.6}"), "absolute+exact"]);
+        }
+    }
+
+    pub fn set_hwdec(&mut self, on: bool) {
+        self.hwdec = on;
+        self.apply_hwdec();
+    }
+
+    fn apply_hwdec(&self) {
+        let mode = match (self.hwdec, self.filtering) {
+            (false, _) => "no",
+            (true, false) => "auto-safe",
+            (true, true) => "auto-copy-safe",
+        };
+        let _ = self.mpv.set_property("hwdec", mode);
     }
 
     /// Paint the current video frame into `rect`.

@@ -2,7 +2,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod effects;
 mod export;
+mod fx_ui;
 mod player;
 mod probe;
 mod sections;
@@ -35,6 +37,7 @@ usage:
   vidtrimmer --export FILE --sections A-B[,C-D...] [--mode fast|smart|accurate|fit]
              [--target-mb N] [--no-downscale] [--keep-duplicates]
              [--audio all|none|1,2...] [--out PATH]
+             [--box X,Y,W,H[,RRGGBB]]... [--blur X,Y,W,H[,STRENGTH]]... [--crop X,Y,W,H]
                                         export without the GUI (times in seconds,
                                         audio tracks numbered from 1)";
 
@@ -98,6 +101,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
     let mut target_mb = None;
     let mut no_downscale = false;
     let mut keep_duplicates = false;
+    let mut effects = effects::Effects::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -111,6 +115,27 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
             }
             "--no-downscale" => no_downscale = true,
             "--keep-duplicates" => keep_duplicates = true,
+            "--box" | "--blur" | "--crop" => {
+                let v = it.next().ok_or_else(|| format!("{a} needs X,Y,W,H"))?;
+                let (rect, extra) = parse_rect(v)?;
+                match a.as_str() {
+                    "--box" => {
+                        let color = match extra {
+                            Some(hex) => parse_hex_color(hex)?,
+                            None => effects::DEFAULT_BOX_COLOR,
+                        };
+                        effects.regions.push(effects::Region { kind: effects::RegionKind::Box { color }, rect });
+                    }
+                    "--blur" => {
+                        let strength = match extra {
+                            Some(v) => v.parse::<f32>().map_err(|_| format!("bad blur strength {v}"))?,
+                            None => effects::DEFAULT_BLUR,
+                        };
+                        effects.regions.push(effects::Region { kind: effects::RegionKind::Blur { strength }, rect });
+                    }
+                    _ => effects.crop = Some(rect),
+                }
+            }
             s if !s.starts_with("--") && file.is_none() => file = Some(PathBuf::from(s)),
             s => return Err(format!("unknown argument {s}")),
         }
@@ -148,7 +173,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
             })
             .collect::<Result<_, _>>()?,
     };
-    let output = out.unwrap_or_else(|| export::output_path(&file, &settings, settings.cut_mode, &info));
+    let output = out.unwrap_or_else(|| export::output_path(&file, &settings, settings.cut_mode, &info, &effects));
     let job = export::Job {
         input: file,
         output,
@@ -163,6 +188,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
         allow_downscale: settings.allow_downscale && !no_downscale,
         unique_fps: None,
         drop_duplicates: settings.drop_duplicates && !keep_duplicates,
+        effects,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -177,4 +203,28 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
         }
     }
     Err("export thread stopped unexpectedly".into())
+}
+
+/// "X,Y,W,H[,extra]" in source pixels.
+fn parse_rect(v: &str) -> Result<(eframe::egui::Rect, Option<&str>), String> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+    if parts.len() < 4 || parts.len() > 5 {
+        return Err(format!("expected X,Y,W,H[,extra], got {v:?}"));
+    }
+    let n = |s: &str| s.parse::<f32>().map_err(|_| format!("bad number {s:?} in {v:?}"));
+    let (x, y, w, h) = (n(parts[0])?, n(parts[1])?, n(parts[2])?, n(parts[3])?);
+    if w < effects::MIN_SIZE || h < effects::MIN_SIZE {
+        return Err(format!("region {v:?} is too small"));
+    }
+    let rect = eframe::egui::Rect::from_min_size(eframe::egui::pos2(x, y), eframe::egui::vec2(w, h));
+    Ok((rect, parts.get(4).copied()))
+}
+
+fn parse_hex_color(s: &str) -> Result<[u8; 3], String> {
+    let h = s.trim_start_matches('#');
+    if h.len() != 6 {
+        return Err(format!("colour must be RRGGBB, got {s:?}"));
+    }
+    let c = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| format!("bad colour {s:?}"));
+    Ok([c(0)?, c(2)?, c(4)?])
 }
