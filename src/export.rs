@@ -2,7 +2,6 @@
 
 use crate::effects::Effects;
 use crate::probe::{self, MediaInfo};
-use crate::sections::Section;
 use crate::settings::{CutMode, Settings};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -17,17 +16,40 @@ pub enum Msg {
     Done(Result<PathBuf, String>),
 }
 
-#[derive(Clone)]
-pub struct Job {
-    pub input: PathBuf,
-    pub output: PathBuf,
-    pub sections: Vec<Section>,
-    pub mode: CutMode,
-    pub crf: u8,
-    pub preset: String,
+/// One input file.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub path: PathBuf,
     pub info: MediaInfo,
     /// Needed for fast/smart; probed on demand if missing.
     pub keyframes: Option<Vec<f64>>,
+    /// Measured frames per second that actually change; probed on demand when needed.
+    pub unique_fps: Option<f64>,
+}
+
+/// A stretch of one source, in that file's own time. Parts are joined in order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub src: usize,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Part {
+    pub fn len(&self) -> f64 {
+        self.end - self.start
+    }
+}
+
+#[derive(Clone)]
+pub struct Job {
+    /// input files; the first one sets the output format (all must share codec / size / tracks)
+    pub sources: Vec<Source>,
+    pub parts: Vec<Part>,
+    pub output: PathBuf,
+    pub mode: CutMode,
+    pub crf: u8,
+    pub preset: String,
     /// Source audio track indices (0-based among audio streams) to keep, in output order.
     /// Empty = export without audio.
     pub audio_tracks: Vec<usize>,
@@ -35,12 +57,38 @@ pub struct Job {
     pub target_bytes: u64,
     /// Fit-size mode: allow lowering resolution / frame rate.
     pub allow_downscale: bool,
-    /// Measured frames per second that actually change; probed on demand when needed.
-    pub unique_fps: Option<f64>,
     /// Fit-size mode: drop repeated frames.
     pub drop_duplicates: bool,
     /// Boxes, blurs and crop over the whole export.
     pub effects: Effects,
+}
+
+impl Job {
+    /// Format reference (codec, frame rate, tracks, size): the first source.
+    fn info(&self) -> &MediaInfo {
+        &self.sources[0].info
+    }
+
+    fn path(&self, part: &Part) -> String {
+        p(&self.sources[part.src].path)
+    }
+
+    fn total(&self) -> f64 {
+        self.parts.iter().map(Part::len).sum()
+    }
+
+    /// Unique frame rate over everything exported (weighted by part length), if measured.
+    fn unique_fps(&self) -> Option<f64> {
+        let total = self.total();
+        if total <= 0.0 {
+            return None;
+        }
+        let mut acc = 0.0;
+        for part in &self.parts {
+            acc += self.sources[part.src].unique_fps? * part.len();
+        }
+        Some(acc / total)
+    }
 }
 
 /// `-c:a:N <codec> -b:a:N <rate>` for output audio stream `out_idx`.
@@ -57,6 +105,23 @@ fn audio_stream_args(info: &MediaInfo, src_idx: usize, out_idx: usize, ext: &str
         a.extend([format!("-metadata:s:a:{out_idx}"), format!("language={l}")]);
     }
     a
+}
+
+/// Clips joined into one export must be the same kind of video.
+pub fn check_compatible(sources: &[Source]) -> Result<(), String> {
+    let Some(first) = sources.first() else { return Ok(()) };
+    let a = &first.info;
+    for src in &sources[1..] {
+        let b = &src.info;
+        let name = src.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if a.has_video() != b.has_video() || a.vcodec != b.vcodec || (a.width, a.height) != (b.width, b.height) {
+            return Err(format!("{name} differs from the first clip (codec or resolution); clips must match to be stitched"));
+        }
+        if a.audio.len() != b.audio.len() {
+            return Err(format!("{name} has {} audio tracks, the first clip has {}", b.audio.len(), a.audio.len()));
+        }
+    }
+    Ok(())
 }
 
 /// Pick a free output path: `<dir>/<stem><suffix>.<ext>`, then `<suffix>2`, `<suffix>3`, ...
@@ -167,6 +232,16 @@ fn copy_len(len: f64, info: &MediaInfo) -> f64 {
     (len - 0.5 / info.fps).max(0.5 / info.fps)
 }
 
+/// Timestamp of the first video packet in a file.
+fn first_video_pts(path: &Path) -> Option<f64> {
+    let out = sys::command("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-read_intervals", "%+#1", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+}
+
 /// Real length of a stream-copied video part, for the concat list.
 fn part_len(path: &Path, nominal: f64, info: &MediaInfo) -> f64 {
     if info.reorder == 0 || info.fps <= 0.0 {
@@ -187,6 +262,13 @@ fn part_len(path: &Path, nominal: f64, info: &MediaInfo) -> f64 {
 /// Quarter of a frame. Re-encoded cuts are shifted back by this so a frame sitting exactly on a
 /// cut point (with a few µs of timestamp jitter, common in screen recordings) is consistently
 /// included at an in point and excluded at an out point.
+/// Re-encoded stretches end this far before their end point: frames sit a whole frame apart,
+/// so this still includes the last wanted frame while tolerating timestamp jitter (screen
+/// recordings drift by a few hundredths of a frame) that a tighter margin let through.
+fn half_frame(info: &MediaInfo) -> f64 {
+    if info.fps > 0.0 { 0.5 / info.fps } else { 0.0 }
+}
+
 fn quarter_frame(info: &MediaInfo) -> f64 {
     if info.fps > 0.0 { 0.25 / info.fps } else { 0.0 }
 }
@@ -318,26 +400,36 @@ pub fn run(mut job: Job, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
 }
 
 fn run_inner(job: &mut Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
-    if job.sections.is_empty() {
+    if job.parts.is_empty() || job.sources.is_empty() {
         return Err("no sections marked".into());
     }
-    if job.output == job.input {
-        return Err("output would overwrite the source".into());
+    if job.sources.iter().any(|s| s.path == job.output) {
+        return Err("output would overwrite a source".into());
     }
-    if let Some(&bad) = job.audio_tracks.iter().find(|&&k| k >= job.info.audio.len()) {
+    check_compatible(&job.sources)?;
+    if let Some(&bad) = job.audio_tracks.iter().find(|&&k| k >= job.info().audio.len()) {
         return Err(format!("audio track {} does not exist", bad + 1));
     }
-    if !job.info.has_video() && job.audio_tracks.is_empty() {
+    if !job.info().has_video() && job.audio_tracks.is_empty() {
         return Err("nothing to export: no video and all audio tracks removed".into());
     }
-    let mode = effective_mode(job.mode, &job.info, &job.effects);
-    if matches!(mode, CutMode::Fast | CutMode::Smart) && job.info.has_video() && job.keyframes.is_none() {
-        let _ = tx.send(Msg::Progress { frac: 0.0, stage: "reading keyframes".into() });
-        job.keyframes = Some(probe::keyframes(&job.input, job.info.start_time)?);
-    }
-    if mode == CutMode::FitSize && job.drop_duplicates && job.info.has_video() && job.unique_fps.is_none() {
-        let _ = tx.send(Msg::Progress { frac: 0.0, stage: "counting unique frames".into() });
-        job.unique_fps = probe::unique_fps(&job.input, job.info.duration).ok();
+    let mode = effective_mode(job.mode, job.info(), &job.effects);
+    let used: Vec<usize> = {
+        let mut u: Vec<usize> = job.parts.iter().map(|p| p.src).collect();
+        u.sort_unstable();
+        u.dedup();
+        u
+    };
+    for &i in &used {
+        let src = &mut job.sources[i];
+        if matches!(mode, CutMode::Fast | CutMode::Smart) && src.info.has_video() && src.keyframes.is_none() {
+            let _ = tx.send(Msg::Progress { frac: 0.0, stage: "reading keyframes".into() });
+            src.keyframes = Some(probe::keyframes(&src.path, src.info.start_time)?);
+        }
+        if mode == CutMode::FitSize && job.drop_duplicates && src.info.has_video() && src.unique_fps.is_none() {
+            let _ = tx.send(Msg::Progress { frac: 0.0, stage: "counting unique frames".into() });
+            src.unique_fps = probe::unique_fps(&src.path, src.info.duration).ok();
+        }
     }
     let tmp = TempDir::new()?;
     match mode {
@@ -350,90 +442,112 @@ fn run_inner(job: &mut Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(),
 
 /// Stream copy; each section starts at the keyframe at or before its in point.
 fn fast(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
-    let kfs = job.keyframes.as_deref().unwrap_or(&[]);
-    let spans: Vec<(f64, f64)> = job
-        .sections
+    let spans: Vec<Part> = job
+        .parts
         .iter()
-        .map(|s| {
-            let start = if job.info.has_video() { probe::kf_at_or_before(kfs, s.start) } else { s.start };
-            (start, s.end)
+        .map(|pt| {
+            let src = &job.sources[pt.src];
+            let kfs = src.keyframes.as_deref().unwrap_or(&[]);
+            let start = if src.info.has_video() { probe::kf_at_or_before(kfs, pt.start) } else { pt.start };
+            Part { start, ..*pt }
         })
         .collect();
-    let total: f64 = spans.iter().map(|(a, b)| b - a).sum();
+    let total: f64 = spans.iter().map(Part::len).sum();
     let single = spans.len() == 1;
-    let mut r = Runner { tx, cancel, total_weight: total * if single { 1.0 } else { 1.2 }, done_weight: 0.0 };
+    let mut r = Runner { tx, cancel, total_weight: total, done_weight: 0.0 };
 
-    let mut parts = Vec::new();
-    for (i, &(a, b)) in spans.iter().enumerate() {
-        let out = if single { job.output.clone() } else { tmp.file(&format!("part{i}.mkv")) };
-        let mut args = vec![
-            // nudge past the keyframe so the demuxer seeks exactly onto it, not the one before
-            s("-ss"), ts(a + 0.0005), s("-i"), p(&job.input), s("-t"), ts(copy_len(b - a, &job.info)),
-            s("-map"), s("0:v:0?"),
-        ];
+    let maps = |args: &mut Vec<String>| {
+        args.extend([s("-map"), s("0:v:0?")]);
         for &k in &job.audio_tracks {
             args.extend([s("-map"), format!("0:a:{k}")]);
         }
-        args.extend([s("-c"), s("copy"), s("-avoid_negative_ts"), s("make_zero")]);
-        if single {
-            args.extend(container_args(&out));
-        }
-        args.push(p(&out));
-        r.ffmpeg(&format!("copying section {}/{}", i + 1, spans.len()), &args, b - a, b - a)?;
-        let len = if single { b - a } else { part_len(&out, b - a, &job.info) };
-        parts.push((out, len));
-    }
-    if !single {
-        let list = concat_list(tmp, "parts.txt", &parts)?;
+    };
+    if single {
+        let pt = &spans[0];
+        let (a, b) = (pt.start, pt.end);
         let mut args = vec![
-            s("-f"), s("concat"), s("-safe"), s("0"), s("-i"), p(&list),
-            s("-map"), s("0"), s("-c"), s("copy"),
+            // nudge past the keyframe so the demuxer seeks exactly onto it, not the one before
+            s("-ss"), ts(a + 0.0005), s("-i"), job.path(pt), s("-t"), ts(copy_len(b - a, job.info())),
         ];
+        maps(&mut args);
+        args.extend([s("-c"), s("copy"), s("-avoid_negative_ts"), s("make_zero")]);
         args.extend(container_args(&job.output));
         args.push(p(&job.output));
-        r.ffmpeg("joining", &args, total, total * 0.2)?;
+        return r.ffmpeg("copying", &args, total, total);
     }
-    Ok(())
+    // Several parts (sections and/or clips): copy each to its own file, then join. A copied part
+    // can start with a little audio before its first video keyframe; joining from each part's
+    // first video frame (concat in point) keeps video continuous across every join, including
+    // joins between different clips.
+    let mut list = String::from("ffconcat version 1.0\n");
+    for (i, pt) in spans.iter().enumerate() {
+        let (a, b) = (pt.start, pt.end);
+        let out = tmp.file(&format!("part{i}.mkv"));
+        let mut args = vec![
+            // nudge past the keyframe so the demuxer seeks exactly onto it, not the one before
+            s("-ss"), ts(a + 0.0005), s("-i"), job.path(pt), s("-t"), ts(copy_len(b - a, job.info())),
+        ];
+        maps(&mut args);
+        args.extend([s("-c"), s("copy"), s("-avoid_negative_ts"), s("make_zero"), p(&out)]);
+        r.ffmpeg(&format!("copying part {}/{}", i + 1, spans.len()), &args, b - a, b - a)?;
+        let len = part_len(&out, b - a, job.info());
+        let vstart = if job.info().has_video() { first_video_pts(&out).unwrap_or(0.0) } else { 0.0 };
+        list.push_str(&format!(
+            "file '{}'\ninpoint {}\noutpoint {}\n",
+            p(&out).replace('\'', "'\\''"),
+            ts(vstart),
+            ts(vstart + len)
+        ));
+    }
+    let list_path = tmp.file("parts.txt");
+    std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
+    let mut args = vec![s("-f"), s("concat"), s("-safe"), s("0"), s("-i"), p(&list_path), s("-map"), s("0"), s("-c"), s("copy")];
+    args.extend(container_args(&job.output));
+    args.push(p(&job.output));
+    r.total_weight += total * 0.2;
+    r.ffmpeg("joining", &args, total, total * 0.2)
 }
 
 /// Re-encode from each in point to the next keyframe, copy from there to the out point.
 /// Audio is re-encoded in one pass (cheap) so it lines up exactly.
 fn smart(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
-    let info = &job.info;
+    let info = job.info();
     if !info.has_video() {
         return accurate(job, tx, cancel);
     }
     let (encoder, tag) = smart_encoder(info).ok_or("no matching encoder for smart mode")?;
-    let kfs = job.keyframes.as_deref().unwrap_or(&[]);
     let frame = if info.fps > 0.0 { 1.0 / info.fps } else { 1.0 / 30.0 };
-    let total = job.sections.iter().map(Section::len).sum::<f64>();
+    let total = job.total();
     let naudio = job.audio_tracks.len();
 
-    // (start, end, encode?) pieces
-    let mut pieces: Vec<(f64, f64, bool)> = Vec::new();
-    for sec in &job.sections {
-        match probe::kf_at_or_after(kfs, sec.start) {
-            Some(k) if k < sec.end - frame => {
-                if k - sec.start > frame * 0.5 {
-                    pieces.push((sec.start, k, true));
+    // (part, encode?) pieces
+    let mut pieces: Vec<(Part, bool)> = Vec::new();
+    for pt in &job.parts {
+        let kfs = job.sources[pt.src].keyframes.as_deref().unwrap_or(&[]);
+        match probe::kf_at_or_after(kfs, pt.start) {
+            Some(k) if k < pt.end - frame => {
+                if k - pt.start > frame * 0.5 {
+                    pieces.push((Part { end: k, ..*pt }, true));
                 }
-                pieces.push((k, sec.end, false));
+                pieces.push((Part { start: k, ..*pt }, false));
             }
-            _ => pieces.push((sec.start, sec.end, true)),
+            _ => pieces.push((*pt, true)),
         }
     }
-    let enc_len: f64 = pieces.iter().filter(|p| p.2).map(|p| p.1 - p.0).sum();
+    let enc_len: f64 = pieces.iter().filter(|p| p.1).map(|p| p.0.len()).sum();
     // re-encoding costs far more per second than copying
     let enc_w = 8.0;
     let total_weight = enc_len * enc_w + (total - enc_len) + if naudio > 0 { total * 0.5 } else { 0.0 } + total * 0.2;
     let mut r = Runner { tx, cancel, total_weight, done_weight: 0.0 };
 
     let mut parts = Vec::new();
-    for (i, &(a, b, encode)) in pieces.iter().enumerate() {
+    for (i, (pt, encode)) in pieces.iter().enumerate() {
+        let (a, b, encode) = (pt.start, pt.end, *encode);
         let out = tmp.file(&format!("v{i}.ts"));
-        let len = if encode { b - a } else { copy_len(b - a, info) };
         let seek = if encode { a - quarter_frame(info) } else { a + 0.0005 };
-        let mut args = vec![s("-ss"), ts(seek), s("-i"), p(&job.input), s("-t"), ts(len)];
+        // re-encoded edge: from just before a to just before b (= the keyframe that follows)
+        let len = if encode { (b - half_frame(info)) - seek } else { copy_len(b - a, info) };
+        let mut args = vec![s("-ss"), ts(seek), s("-i"), job.path(pt), s("-t"), ts(len)];
         args.extend([s("-map"), s("0:v:0"), s("-an"), s("-sn"), s("-dn")]);
         if encode {
             args.extend([s("-c:v"), s(encoder), s("-preset"), job.preset.clone(), s("-crf"), job.crf.to_string()]);
@@ -463,10 +577,10 @@ fn smart(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Res
         let apath = tmp.file("audio.mka");
         let mut args = Vec::new();
         let q = quarter_frame(info);
-        for sec in &job.sections {
-            args.extend([s("-ss"), ts(sec.start - q), s("-to"), ts(sec.end - q), s("-i"), p(&job.input)]);
+        for pt in &job.parts {
+            args.extend([s("-ss"), ts(pt.start - q), s("-to"), ts(pt.end - q), s("-i"), job.path(pt)]);
         }
-        let n = job.sections.len();
+        let n = job.parts.len();
         let mut graph = String::new();
         for (j, &k) in job.audio_tracks.iter().enumerate() {
             for i in 0..n {
@@ -509,14 +623,14 @@ fn smart(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Res
 /// Inputs + filter graph that trims every section and joins them. Outputs are labelled `[v]`
 /// (if the source has video) and `[a0]`, `[a1]`, ... for the kept audio tracks.
 fn trim_concat(job: &Job) -> (Vec<String>, String) {
-    let info = &job.info;
-    let n = job.sections.len();
+    let info = job.info();
+    let n = job.parts.len();
     let naudio = job.audio_tracks.len();
     let v = usize::from(info.has_video());
     let mut args = Vec::new();
-    let q = quarter_frame(info);
-    for sec in &job.sections {
-        args.extend([s("-ss"), ts(sec.start - q), s("-to"), ts(sec.end - q), s("-i"), p(&job.input)]);
+    let (q, h) = (quarter_frame(info), half_frame(info));
+    for pt in &job.parts {
+        args.extend([s("-ss"), ts(pt.start - q), s("-to"), ts(pt.end - h), s("-i"), job.path(pt)]);
     }
     // reset each section to start at 0 so the joins don't inherit the quarter-frame offset
     let mut graph = String::new();
@@ -553,8 +667,8 @@ fn trim_concat(job: &Job) -> (Vec<String>, String) {
 
 /// Full re-encode, frame exact.
 fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
-    let info = &job.info;
-    let total = job.sections.iter().map(Section::len).sum::<f64>();
+    let info = job.info();
+    let total = job.total();
     let mut r = Runner { tx, cancel, total_weight: total, done_weight: 0.0 };
     let out_ext = src_ext(&job.output);
 
@@ -762,9 +876,9 @@ fn too_small(duration: f64, kbps_needed: f64, target_bytes: u64) -> String {
 }
 
 fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), String> {
-    let info = &job.info;
-    let total = job.sections.iter().map(Section::len).sum::<f64>();
-    let unique = if job.drop_duplicates { job.unique_fps } else { None };
+    let info = job.info();
+    let total = job.total();
+    let unique = if job.drop_duplicates { job.unique_fps() } else { None };
     let plan_info = info_after_effects(info, &job.effects);
     let mut plan = plan_fit(&plan_info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale, unique)?;
     let _ = tx.send(Msg::Progress { frac: 0.0, stage: format!("plan: {}", plan.describe()) });

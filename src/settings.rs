@@ -54,6 +54,10 @@ pub struct Settings {
     pub allow_downscale: bool,
     /// Fit-size mode: drop repeated frames (variable frame rate output).
     pub drop_duplicates: bool,
+    /// Opening / dropping more files adds them to one stitched timeline.
+    pub stitch_clips: bool,
+    /// Line up overlapping clips automatically (else back to back).
+    pub auto_align: bool,
     pub hwdec: bool,
     pub volume: f64,
 }
@@ -70,6 +74,8 @@ impl Default for Settings {
             target_mb: 10.0,
             allow_downscale: true,
             drop_duplicates: true,
+            stitch_clips: false,
+            auto_align: true,
             hwdec: true,
             volume: 70.0,
         }

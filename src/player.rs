@@ -102,13 +102,17 @@ impl Player {
     }
 
     pub fn load(&mut self, path: &Path) -> Result<(), String> {
-        let p = path.to_string_lossy();
+        self.load_url(&path.to_string_lossy())
+    }
+
+    /// Load a file path or mpv URL (e.g. an `edl://` timeline of several clips).
+    pub fn load_url(&mut self, p: &str) -> Result<(), String> {
         self.loaded = false;
         self.seek_target = None;
         self.time = 0.0;
         self.duration = 0.0;
         self.mpv.set_property("pause", true).ok();
-        self.mpv.command("loadfile", &[&p, "replace"]).map_err(|e| format!("mpv loadfile: {e}"))
+        self.mpv.command("loadfile", &[p, "replace"]).map_err(|e| format!("mpv loadfile: {e}"))
     }
 
     /// Poll playback state; call once per frame.

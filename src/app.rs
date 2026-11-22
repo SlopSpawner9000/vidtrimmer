@@ -1,6 +1,10 @@
-use crate::export::{self, Job, Msg};
+mod stitch;
+
+use crate::export::{self, Job, Msg, Source};
+use crate::timeline::Timeline;
 use crate::player::Player;
 use crate::probe::{self, MediaInfo};
+use stitch::{C_STITCH, Compare};
 use crate::sections::Sections;
 use crate::settings::{CutMode, PRESETS, Settings};
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
@@ -24,9 +28,14 @@ const C_OK: Color32 = Color32::from_rgb(110, 200, 120);
 const C_ERR: Color32 = Color32::from_rgb(235, 100, 90);
 
 enum Loaded {
-    Info(u64, Result<MediaInfo, String>),
-    Keyframes(u64, Vec<f64>),
-    UniqueFps(u64, f64),
+    /// single file probed (keyframes / unique fps follow)
+    Single(u64, Result<Source, String>),
+    Keyframes(u64, usize, Vec<f64>),
+    UniqueFps(u64, usize, f64),
+    /// stitched timeline assembled
+    Timeline(u64, Timeline),
+    Status(u64, String),
+    Compare(u64, usize, Result<[egui::ColorImage; 2], String>),
 }
 
 struct Exporting {
@@ -41,6 +50,8 @@ struct Exporting {
 enum Drag {
     Scrub,
     Edge { idx: usize, is_start: bool },
+    /// a stitch marker between clip i and i+1
+    Stitch(usize),
 }
 
 pub struct App {
@@ -72,10 +83,18 @@ pub struct App {
     audio_keep: Vec<bool>,
     /// Audio track currently played back (index among audio tracks).
     audio_listen: Option<usize>,
+    /// the loaded clip(s); `file` / `info` / `keyframes` / `unique_fps` above are derived from it
+    timeline: Timeline,
+    /// seek here once a reloaded timeline is playable
+    pending_seek: Option<f64>,
+    /// background alignment running
+    aligning: bool,
+    compare: Option<Compare>,
+    compare_rx: Option<Receiver<Loaded>>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         style(&cc.egui_ctx);
         let settings = Settings::load();
         let (player, player_err) = match Player::new(cc, settings.hwdec, settings.volume) {
@@ -105,9 +124,17 @@ impl App {
             controls_width: (0.0, 0.0),
             effects: crate::effects::Effects::default(),
             fx: crate::fx_ui::FxEditor::default(),
+            timeline: Timeline::default(),
+            pending_seek: None,
+            aligning: false,
+            compare: None,
+            compare_rx: None,
         };
-        if let Some(f) = file {
-            app.open(&cc.egui_ctx, f);
+        match files.len() {
+            0 => {}
+            1 => app.open(&cc.egui_ctx, files.into_iter().next().unwrap()),
+            // several files at launch (e.g. "Open with" on a selection): stitch them
+            _ => app.add_clips(&cc.egui_ctx, files),
         }
         app
     }
@@ -133,14 +160,7 @@ impl App {
             self.set_status(e, C_ERR);
             return;
         }
-        self.sections.clear_all();
-        self.info = None;
-        self.keyframes = None;
-        self.unique_fps = None;
-        self.effects = crate::effects::Effects::default();
-        self.fx.reset();
-        self.audio_keep.clear();
-        self.audio_listen = None;
+        self.reset_for_new_media();
         self.load_gen += 1;
         let generation = self.load_gen;
         let (tx, rx) = channel();
@@ -152,16 +172,17 @@ impl App {
             let start = info.as_ref().map(|i| i.start_time).unwrap_or(0.0);
             let info_duration = info.as_ref().map(|i| i.duration).unwrap_or(0.0);
             let has_video = info.as_ref().map(|i| i.has_video()).unwrap_or(false);
-            let _ = tx.send(Loaded::Info(generation, info));
+            let src = info.map(|info| Source { path: p.clone(), info, keyframes: None, unique_fps: None });
+            let _ = tx.send(Loaded::Single(generation, src));
             ctx2.request_repaint();
             if has_video && let Ok(k) = probe::keyframes(&p, start) {
-                let _ = tx.send(Loaded::Keyframes(generation, k));
+                let _ = tx.send(Loaded::Keyframes(generation, 0, k));
                 ctx2.request_repaint();
             }
             // decodes the whole video (~5s per minute of 1080p), so it goes last
             let duration = info_duration;
             if has_video && let Ok(f) = probe::unique_fps(&p, duration) {
-                let _ = tx.send(Loaded::UniqueFps(generation, f));
+                let _ = tx.send(Loaded::UniqueFps(generation, 0, f));
                 ctx2.request_repaint();
             }
         });
@@ -171,7 +192,23 @@ impl App {
         self.file = Some(path);
     }
 
-    fn open_dialog(&mut self, ctx: &egui::Context) {
+    /// Forget everything about the previous media.
+    fn reset_for_new_media(&mut self) {
+        self.sections.clear_all();
+        self.file = None;
+        self.info = None;
+        self.keyframes = None;
+        self.unique_fps = None;
+        self.timeline = Timeline::default();
+        self.effects = crate::effects::Effects::default();
+        self.fx.reset();
+        self.audio_keep.clear();
+        self.audio_listen = None;
+        self.compare = None;
+        self.aligning = false;
+    }
+
+    fn file_dialog(&self) -> rfd::FileDialog {
         let mut dlg = rfd::FileDialog::new()
             .set_title("Open video")
             .add_filter("Video", &["mp4", "mkv", "mov", "webm", "avi", "ts", "m4v", "flv", "wmv", "mpg", "mpeg"])
@@ -179,30 +216,60 @@ impl App {
         if let Some(dir) = self.file.as_ref().and_then(|f| f.parent()) {
             dlg = dlg.set_directory(dir);
         }
-        if let Some(p) = dlg.pick_file() {
+        dlg
+    }
+
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        if self.settings.stitch_clips {
+            if let Some(paths) = self.file_dialog().pick_files() {
+                self.open_paths(ctx, paths);
+            }
+        } else if let Some(p) = self.file_dialog().pick_file() {
             self.open(ctx, p);
         }
     }
 
-    fn poll_background(&mut self) {
-        if let Some(rx) = &self.load_rx {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    Loaded::Info(g, res) if g == self.load_gen => match res {
-                        Ok(i) => {
-                            self.audio_keep = vec![true; i.audio.len()];
-                            self.audio_listen = (!i.audio.is_empty()).then_some(0);
-                            self.info = Some(i);
-                        }
-                        Err(e) => {
-                            self.status = e;
-                            self.status_color = C_ERR;
-                        }
-                    },
-                    Loaded::Keyframes(g, k) if g == self.load_gen => self.keyframes = Some(k),
-                    Loaded::UniqueFps(g, f) if g == self.load_gen => self.unique_fps = Some(f),
-                    _ => {}
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        let mut msgs: Vec<Loaded> = Vec::new();
+        for rx in [&self.load_rx, &self.compare_rx].into_iter().flatten() {
+            while let Ok(m) = rx.try_recv() {
+                msgs.push(m);
+            }
+        }
+        for msg in msgs {
+            match msg {
+                Loaded::Single(g, res) if g == self.load_gen => match res {
+                    Ok(src) => {
+                        self.timeline = Timeline::single(src);
+                        // playback already has the file loaded
+                        self.timeline_changed(ctx, false);
+                    }
+                    Err(e) => self.set_status(e, C_ERR),
+                },
+                Loaded::Keyframes(g, i, k) if g == self.load_gen => {
+                    if let Some(c) = self.timeline.clips.get_mut(i) {
+                        c.src.keyframes = Some(k);
+                    }
+                    self.keyframes = self.timeline.keyframes_combined();
                 }
+                Loaded::UniqueFps(g, i, f) if g == self.load_gen => {
+                    if let Some(c) = self.timeline.clips.get_mut(i) {
+                        c.src.unique_fps = Some(f);
+                    }
+                    self.unique_fps = self.timeline.unique_fps();
+                }
+                Loaded::Timeline(g, tl) if g == self.load_gen => {
+                    self.aligning = false;
+                    let n = tl.len();
+                    self.timeline = tl;
+                    self.timeline_changed(ctx, true);
+                    if n > 1 {
+                        self.set_status(format!("{n} clips stitched · {}", fmt_time(self.timeline.duration())), Color32::GRAY);
+                    }
+                }
+                Loaded::Status(g, m) if g == self.load_gen => self.set_status(m, Color32::GRAY),
+                Loaded::Compare(g, join, res) if g == self.load_gen => self.compare_loaded(ctx, join, res),
+                _ => {}
             }
         }
         let mut finished = None;
@@ -251,15 +318,12 @@ impl App {
         }
         let output = export::output_path(&file, &self.settings, self.settings.cut_mode, &info, &self.effects);
         let job = Job {
-            input: file,
+            sources: self.timeline.clips.iter().map(|c| c.src.clone()).collect(),
+            parts: self.sections.list().iter().flat_map(|s| self.timeline.parts_for(s.start, s.end)).collect(),
             output: output.clone(),
-            sections: self.sections.list().to_vec(),
             mode: self.settings.cut_mode,
             crf: self.settings.crf,
             preset: self.settings.preset.clone(),
-            info,
-            keyframes: self.keyframes.clone(),
-            unique_fps: self.unique_fps,
             drop_duplicates: self.settings.drop_duplicates,
             effects: self.effects.clone(),
             audio_tracks: self.kept_audio(),
@@ -433,6 +497,34 @@ impl App {
             }
         }
 
+        // stitches between clips: overlap band on top, marker where playback switches clips
+        for i in 0..self.timeline.stitches.len() {
+            let (lo, hi) = self.timeline.stitch_range(i);
+            if hi > lo {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x_of(lo), track.top() - 4.0), Pos2::new(x_of(hi), track.top() - 1.0)),
+                    0.0,
+                    C_STITCH.gamma_multiply(0.5),
+                );
+            }
+            let x = x_of(self.timeline.stitches[i]);
+            painter.line_segment([Pos2::new(x, track.top() - 4.0), Pos2::new(x, track.bottom())], Stroke::new(2.0, C_STITCH));
+            painter.add(egui::Shape::convex_polygon(
+                vec![Pos2::new(x - 5.0, track.bottom()), Pos2::new(x + 5.0, track.bottom()), Pos2::new(x, track.bottom() - 7.0)],
+                C_STITCH,
+                Stroke::NONE,
+            ));
+        }
+        let stitch_at = |pos: Pos2, stitches: &[f64]| -> Option<usize> {
+            stitches
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (i, (x_of(s) - pos.x).abs()))
+                .filter(|&(_, d)| d <= EDGE_GRAB_PX)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        };
+
         // pending in point
         let playhead_t = self.player.as_ref().map(|p| p.time).unwrap_or(0.0);
         if let Some(pin) = self.sections.pending_in {
@@ -466,7 +558,9 @@ impl App {
         };
 
         if let Some(pos) = resp.hover_pos() {
-            if self.drag.is_none() && edge_at(pos, self.sections.list()).is_some() {
+            if self.drag.is_none()
+                && (edge_at(pos, self.sections.list()).is_some() || stitch_at(pos, &self.timeline.stitches).is_some())
+            {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             let t = t_of(pos.x);
@@ -474,11 +568,15 @@ impl App {
         }
 
         if resp.drag_started()
-            && let Some(pos) = resp.interact_pointer_pos() {
+            // what's grabbed is decided where the button went down; a quick drag can be well past
+            // a section edge / stitch marker by the time it counts as a drag
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
                 if let Some((idx, is_start)) = edge_at(pos, self.sections.list()) {
                     self.sections.checkpoint();
                     self.sections.selected = Some(idx);
                     self.drag = Some(Drag::Edge { idx, is_start });
+                } else if let Some(i) = stitch_at(pos, &self.timeline.stitches) {
+                    self.drag = Some(Drag::Stitch(i));
                 } else {
                     self.drag = Some(Drag::Scrub);
                     if let Some(p) = self.player.as_mut() {
@@ -503,6 +601,27 @@ impl App {
                             p.seek(t);
                         }
                     }
+                    Some(Drag::Stitch(i)) => {
+                        // within the overlap; snap to the later clip's keyframes (seamless fast
+                        // export) unless Shift is held
+                        let (lo, hi) = self.timeline.stitch_range(i);
+                        let mut s = t.clamp(lo, hi);
+                        let shift = ui.input(|inp| inp.modifiers.shift);
+                        let next = &self.timeline.clips[i + 1];
+                        if !shift && let Some(kfs) = &next.src.keyframes {
+                            let snap = 6.0 * dur / track.width().max(1.0) as f64;
+                            if let Some(k) = kfs
+                                .iter()
+                                .map(|k| k + next.offset)
+                                .filter(|k| *k >= lo && *k <= hi)
+                                .min_by(|a, b| (a - s).abs().total_cmp(&(b - s).abs()))
+                                && (k - s).abs() <= snap
+                            {
+                                s = k;
+                            }
+                        }
+                        self.timeline.stitches[i] = s;
+                    }
                     None => {}
                 }
             }
@@ -511,6 +630,15 @@ impl App {
                 && let Some(p) = self.player.as_mut() {
                     p.toggle_pause();
                 }
+            if let Some(Drag::Stitch(i)) = self.drag {
+                // playback switches clips at the new point
+                let ctx = ui.ctx().clone();
+                self.timeline_changed(&ctx, true);
+                self.set_status(format!("stitch {} at {}", i + 1, fmt_time(self.timeline.stitches[i])), Color32::GRAY);
+                if self.compare.as_ref().is_some_and(|c| c.join == i) {
+                    self.request_compare(&ctx, i);
+                }
+            }
             self.drag = None;
         }
         if resp.clicked()
@@ -789,6 +917,15 @@ impl App {
             });
 
         ui.add_space(8.0);
+        ui.label("Stitching");
+        ui.checkbox(&mut self.settings.stitch_clips, "Stitch clips")
+            .on_hover_text("Opening or dropping more files adds them to one timeline instead of replacing the current video");
+        ui.add_enabled_ui(self.settings.stitch_clips, |ui| {
+            ui.checkbox(&mut self.settings.auto_align, "Auto-align overlapping clips")
+                .on_hover_text("Find where overlapping clips (e.g. replays saved a few seconds apart) line up, to the frame. Clips that don't overlap go back to back.");
+        });
+
+        ui.add_space(8.0);
         ui.label("Output folder (empty = next to source)");
         ui.text_edit_singleline(&mut self.settings.output_dir);
         ui.horizontal(|ui| {
@@ -844,7 +981,16 @@ impl eframe::App for App {
         if let Some(p) = self.player.as_mut() {
             p.poll();
         }
-        self.poll_background();
+        self.poll_background(&ctx);
+        // after a timeline reload, return to where we were once it's playable
+        if let Some(t) = self.pending_seek
+            && let Some(p) = self.player.as_mut()
+            && p.loaded
+            && p.duration > 0.0
+        {
+            p.seek(t.min(p.duration));
+            self.pending_seek = None;
+        }
 
         let mut dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(dt) = &self.drop_target {
@@ -852,8 +998,8 @@ impl eframe::App for App {
                 dropped.push(p);
             }
         }
-        if let Some(p) = dropped.into_iter().next() {
-            self.open(&ctx, p);
+        if !dropped.is_empty() {
+            self.open_paths(&ctx, dropped);
         }
         let drag_hover = self.drop_target.as_ref().is_some_and(|d| d.hovering())
             || ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -871,11 +1017,15 @@ impl eframe::App for App {
             self.timeline(ui);
             ui.add_space(2.0);
             self.controls(ui, &ctx);
+            if self.timeline.len() > 1 || (self.settings.stitch_clips && !self.timeline.is_empty()) {
+                self.clips_row(ui, &ctx);
+            }
             let has_video = self.info.as_ref().is_some_and(|i| i.has_video());
             let (w, h) = self.info.as_ref().map(|i| (i.width, i.height)).unwrap_or((0, 0));
             self.fx.row(ui, &mut self.effects, has_video && self.player.as_ref().is_some_and(|p| p.loaded), w, h);
             ui.add_space(2.0);
         });
+        self.compare_window(&ctx);
         if self.show_settings {
             egui::Panel::right("settings").default_size(300.0).resizable(true).show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.settings_panel(ui));

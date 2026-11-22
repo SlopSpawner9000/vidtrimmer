@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod align;
 mod effects;
 mod export;
 mod fx_ui;
@@ -10,6 +11,7 @@ mod probe;
 mod sections;
 mod settings;
 mod sys;
+mod timeline;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland_dnd;
 /// Elsewhere winit delivers dropped files itself.
@@ -33,11 +35,15 @@ use std::path::PathBuf;
 
 const USAGE: &str = "\
 usage:
-  vidtrimmer [FILE]                     open the editor
-  vidtrimmer --export FILE --sections A-B[,C-D...] [--mode fast|smart|accurate|fit]
+  vidtrimmer [FILE...]                  open the editor (several files are stitched together)
+  vidtrimmer --export FILE [FILE2...] --sections A-B[,C-D...] [--mode fast|smart|accurate|fit]
              [--target-mb N] [--no-downscale] [--keep-duplicates]
              [--audio all|none|1,2...] [--out PATH]
              [--box X,Y,W,H[,RRGGBB]]... [--blur X,Y,W,H[,STRENGTH]]... [--crop X,Y,W,H]
+             [--no-align]
+                                        several FILEs are stitched into one timeline
+                                        (overlapping replays are lined up automatically;
+                                        --no-align puts them back to back)
                                         export without the GUI (times in seconds,
                                         audio tracks numbered from 1)";
 
@@ -64,7 +70,7 @@ fn main() {
             }
         });
     }
-    let file = args.into_iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let files: Vec<PathBuf> = args.into_iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -85,7 +91,7 @@ fn main() {
     if let Err(e) = eframe::run_native(
         "vidtrimmer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, file)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, files)))),
     ) {
         eprintln!("vidtrimmer: {e}");
         std::process::exit(1);
@@ -93,7 +99,8 @@ fn main() {
 }
 
 fn cli_export(args: &[String]) -> Result<PathBuf, String> {
-    let mut file = None;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut no_align = false;
     let mut secs = None;
     let mut mode = None;
     let mut out = None;
@@ -136,11 +143,14 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
                     _ => effects.crop = Some(rect),
                 }
             }
-            s if !s.starts_with("--") && file.is_none() => file = Some(PathBuf::from(s)),
+            "--no-align" => no_align = true,
+            s if !s.starts_with("--") => files.push(PathBuf::from(s)),
             s => return Err(format!("unknown argument {s}")),
         }
     }
-    let file = file.ok_or("missing FILE")?;
+    if files.is_empty() {
+        return Err("missing FILE".into());
+    }
     let mut settings = settings::Settings::load();
     if let Some(m) = mode {
         settings.cut_mode = match m.as_str() {
@@ -151,14 +161,32 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
             _ => return Err(format!("unknown mode {m}")),
         };
     }
-    let info = probe::probe(&file)?;
+    let sources = files.iter().map(|f| timeline::load_source(f)).collect::<Result<Vec<_>, _>>()?;
+    let tl = if sources.len() == 1 {
+        timeline::Timeline::single(sources.into_iter().next().unwrap())
+    } else {
+        let tl = timeline::assemble(sources, !no_align, |m| eprintln!("{m}"));
+        for (i, c) in tl.clips.iter().enumerate() {
+            eprintln!(
+                "  clip {}: {} at {:.3}s{}",
+                i + 1,
+                c.src.path.display(),
+                c.offset,
+                tl.stitches.get(i).map(|s| format!(", switches to next at {s:.3}s")).unwrap_or_default()
+            );
+        }
+        tl
+    };
+    export::check_compatible(&tl.clips.iter().map(|c| c.src.clone()).collect::<Vec<_>>())?;
+    let info = tl.clips[0].src.info.clone();
+    let total = tl.duration();
     let mut list = sections::Sections::default();
     for part in secs.ok_or("missing --sections")?.split(',') {
         let (a, b) = part.split_once('-').ok_or_else(|| format!("bad section {part}"))?;
         let a: f64 = a.trim().parse().map_err(|_| format!("bad time {a}"))?;
         let b: f64 = b.trim().parse().map_err(|_| format!("bad time {b}"))?;
-        list.mark_in(a.clamp(0.0, info.duration));
-        if !list.mark_out(b.clamp(0.0, info.duration)) {
+        list.mark_in(a.clamp(0.0, total));
+        if !list.mark_out(b.clamp(0.0, total)) {
             return Err(format!("section {part} is too short"));
         }
     }
@@ -173,20 +201,18 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
             })
             .collect::<Result<_, _>>()?,
     };
-    let output = out.unwrap_or_else(|| export::output_path(&file, &settings, settings.cut_mode, &info, &effects));
+    let output = out.unwrap_or_else(|| export::output_path(&files[0], &settings, settings.cut_mode, &info, &effects));
+    let parts = list.list().iter().flat_map(|s| tl.parts_for(s.start, s.end)).collect();
     let job = export::Job {
-        input: file,
+        sources: tl.clips.into_iter().map(|c| c.src).collect(),
+        parts,
         output,
-        sections: list.list().to_vec(),
         mode: settings.cut_mode,
         crf: settings.crf,
         preset: settings.preset.clone(),
-        info,
-        keyframes: None,
         audio_tracks,
         target_bytes: (target_mb.unwrap_or(settings.target_mb) * 1e6) as u64,
         allow_downscale: settings.allow_downscale && !no_downscale,
-        unique_fps: None,
         drop_duplicates: settings.drop_duplicates && !keep_duplicates,
         effects,
     };
