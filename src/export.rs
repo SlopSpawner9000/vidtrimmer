@@ -59,6 +59,8 @@ pub struct Job {
     pub allow_downscale: bool,
     /// Fit-size mode: lift all quality floors (resolution, frame rate, bitrate, audio) to hit the size.
     pub unrestricted: bool,
+    /// Fit-size mode: crunch audio to tiny mono.
+    pub crunch_audio: bool,
     /// Fit-size mode: keep the closest result when the target can't be met.
     pub keep_closest: bool,
     /// Fit-size mode: drop repeated frames.
@@ -707,6 +709,8 @@ fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), Stri
 const MIN_BPP: f64 = 0.04;
 /// Lowest video bitrate (kbit/s) we're willing to produce.
 const MIN_VIDEO_KBPS: f64 = 60.0;
+/// Per-track audio bitrate (mono, 16 kHz) when audio is crunched.
+const CRUNCH_AUDIO_KBPS: u32 = 10;
 /// Floor when restrictions are lifted.
 const MIN_VIDEO_KBPS_UNRESTRICTED: f64 = 4.0;
 
@@ -715,6 +719,8 @@ pub struct FitPlan {
     pub video_kbps: u32,
     /// per kept audio track
     pub audio_kbps: Vec<u32>,
+    /// audio is downmixed to mono 16 kHz
+    pub audio_crunched: bool,
     pub width: u32,
     pub height: u32,
     pub fps: f64,
@@ -741,7 +747,7 @@ impl FitPlan {
             s.push_str(" (source bitrate)");
         }
         if !self.audio_kbps.is_empty() {
-            s.push_str(&format!(" · audio {}", kbps(audio)));
+            s.push_str(&format!(" · audio {}{}", kbps(audio), if self.audio_crunched { " (crunched)" } else { "" }));
         }
         if self.width > 0 {
             s.push_str(&format!(" · {}×{} @ {:.0}", self.width, self.height, self.fps));
@@ -763,9 +769,10 @@ fn usable_bits(target_bytes: u64) -> f64 {
 }
 
 /// AAC bitrate for one track given the overall budget (kbit/s).
-fn audio_kbps_for(total_kbps: f64, channels: u32, unrestricted: bool) -> u32 {
+fn audio_kbps_for(total_kbps: f64, channels: u32, unrestricted: bool, crunch: bool) -> u32 {
     let stereo = channels != 1;
     match total_kbps {
+        _ if crunch => CRUNCH_AUDIO_KBPS,
         t if unrestricted && t < 100.0 => if stereo { 24 } else { 16 },
         t if t >= 2000.0 => if stereo { 160 } else { 96 },
         t if t >= 1000.0 => if stereo { 128 } else { 80 },
@@ -795,7 +802,7 @@ pub fn plan_fit(
     allow_downscale: bool,
     unique_fps: Option<f64>,
 ) -> Result<FitPlan, String> {
-    plan_fit_ex(info, duration, target_bytes, audio_tracks, allow_downscale, false, unique_fps)
+    plan_fit_ex(info, duration, target_bytes, audio_tracks, allow_downscale, false, false, unique_fps)
 }
 
 /// `unrestricted`: keep stepping resolution / frame rate / bitrate / audio down as far as needed
@@ -807,6 +814,7 @@ pub fn plan_fit_ex(
     audio_tracks: &[usize],
     allow_downscale: bool,
     unrestricted: bool,
+    crunch_audio: bool,
     // Some(unique fps) to drop repeated frames, None to keep every frame
     unique_fps: Option<f64>,
 ) -> Result<FitPlan, String> {
@@ -816,7 +824,7 @@ pub fn plan_fit_ex(
     let total_kbps = usable_bits(target_bytes) / duration / 1000.0;
     let audio_kbps: Vec<u32> = audio_tracks
         .iter()
-        .map(|&k| audio_kbps_for(total_kbps, info.audio.get(k).map(|a| a.channels).unwrap_or(2), unrestricted))
+        .map(|&k| audio_kbps_for(total_kbps, info.audio.get(k).map(|a| a.channels).unwrap_or(2), unrestricted, crunch_audio))
         .collect();
     let audio_sum: f64 = audio_kbps.iter().map(|&a| a as f64).sum();
 
@@ -827,6 +835,7 @@ pub fn plan_fit_ex(
         return Ok(FitPlan {
             video_kbps: 0,
             audio_kbps,
+            audio_crunched: crunch_audio,
             width: 0,
             height: 0,
             fps: 0.0,
@@ -884,6 +893,7 @@ pub fn plan_fit_ex(
     Ok(FitPlan {
         video_kbps: video_kbps.floor() as u32,
         audio_kbps,
+        audio_crunched: crunch_audio,
         width,
         height,
         fps,
@@ -910,7 +920,7 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
     let total = job.total();
     let unique = if job.drop_duplicates { job.unique_fps() } else { None };
     let plan_info = info_after_effects(info, &job.effects);
-    let mut plan = plan_fit_ex(&plan_info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale, job.unrestricted, unique)?;
+    let mut plan = plan_fit_ex(&plan_info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale, job.unrestricted, job.crunch_audio, unique)?;
     let _ = tx.send(Msg::Progress { frac: 0.0, stage: format!("plan: {}", plan.describe()) });
     let has_v = info.has_video();
     // pass 1 is cheaper than pass 2; a retry adds another pass 2
@@ -952,6 +962,9 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
         }
         for (j, &k) in job.audio_tracks.iter().enumerate() {
             args.extend([s("-map"), format!("[a{j}]"), format!("-c:a:{j}"), s("aac"), format!("-b:a:{j}"), format!("{}k", plan.audio_kbps[j])]);
+            if plan.audio_crunched {
+                args.extend([format!("-ac:a:{j}"), s("1"), format!("-ar:a:{j}"), s("16000")]);
+            }
             let t = &info.audio[k];
             if let Some(title) = &t.title {
                 args.extend([format!("-metadata:s:a:{j}"), format!("title={title}")]);
@@ -1061,12 +1074,20 @@ mod tests {
     fn unrestricted_steps_down_further() {
         // 60s into 0.3 MB: the normal plan refuses, unrestricted finds something
         assert!(plan_fit(&gsr(), 60.0, 300_000, &[0], true, None).is_err());
-        let p = plan_fit_ex(&gsr(), 60.0, 300_000, &[0], false, true, None).unwrap();
+        let p = plan_fit_ex(&gsr(), 60.0, 300_000, &[0], false, true, false, None).unwrap();
         assert!(p.height < 240 && p.fps < 30.0, "{p:?}");
         let bits = (p.video_kbps + p.audio_kbps.iter().sum::<u32>()) as f64 * 1000.0 * 60.0;
         assert!(bits <= 300_000.0 * 8.0, "{p:?}");
         // still impossible when the container overhead alone doesn't fit
-        assert!(plan_fit_ex(&gsr(), 60.0, 50_000, &[0], false, true, None).is_err());
+        assert!(plan_fit_ex(&gsr(), 60.0, 50_000, &[0], false, true, false, None).is_err());
+    }
+
+    #[test]
+    fn crunched_audio_gives_video_more() {
+        let a = plan_fit_ex(&gsr(), 60.0, 3_000_000, &[0], true, false, false, None).unwrap();
+        let b = plan_fit_ex(&gsr(), 60.0, 3_000_000, &[0], true, false, true, None).unwrap();
+        assert_eq!(b.audio_kbps, vec![10]);
+        assert!(b.video_kbps > a.video_kbps, "{a:?} {b:?}");
     }
 
     #[test]

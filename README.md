@@ -5,7 +5,7 @@ A small, fast video trimmer. Open a clip, mark one or more sections, export them
 ## Features
 
 - Mark several sections on a timeline and export them joined in timeline order
-- Cut modes: **Fast** (stream copy, snaps to keyframes), **Smart** (re-encodes only the head of each section), **Accurate** (full re-encode) and **Fit size** (two-pass encode under a target size, e.g. 10 MB; the **Lift all limits** toggle keeps lowering resolution, frame rate, bitrate and audio until it fits, and only fails when the size is truly impossible)
+- Cut modes: **Fast** (stream copy, snaps to keyframes), **Smart** (re-encodes only the head of each section), **Accurate** (full re-encode) and **Fit size** (two-pass encode under a target size, e.g. 10 MB; the **Lift all limits** toggle keeps lowering resolution, frame rate, bitrate and audio until it fits, and only fails when the size is truly impossible; **Crunch audio** squeezes audio to ~10 kbit/s mono so the video gets the bits)
 - Stitch several clips into one timeline (overlapping replays are lined up automatically)
 - Box, blur and crop effects
 - Pick which audio tracks to keep
@@ -44,7 +44,7 @@ Click a section to select it and drag its edges to adjust.
 ```
 vidtrimmer [FILE...]
 vidtrimmer --export FILE [FILE2...] --sections A-B[,C-D...] [--mode fast|smart|accurate|fit]
-           [--target-mb N] [--unrestricted] [--audio all|none|1,2...] [--out PATH] [--no-align] ...
+           [--target-mb N] [--unrestricted] [--crunch-audio] [--audio all|none|1,2...] [--out PATH] [--no-align] ...
 ```
 
 Run `vidtrimmer --help` for all options. Settings live in `~/.config/vidtrimmer/settings.toml`.

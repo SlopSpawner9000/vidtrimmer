@@ -54,6 +54,8 @@ pub struct Settings {
     pub allow_downscale: bool,
     /// Fit-size mode: lift all limits (resolution, frame rate, bitrate, audio) to reach the size.
     pub unrestricted: bool,
+    /// Fit-size mode: squeeze audio to ~10 kbit/s mono 16 kHz so the video gets the bits.
+    pub crunch_audio: bool,
     /// Fit-size mode: when the target can't be met, keep the closest result instead of deleting it.
     pub keep_closest: bool,
     /// Fit-size mode: drop repeated frames (variable frame rate output).
@@ -78,6 +80,7 @@ impl Default for Settings {
             target_mb: 10.0,
             allow_downscale: true,
             unrestricted: false,
+            crunch_audio: false,
             keep_closest: true,
             drop_duplicates: true,
             stitch_clips: false,

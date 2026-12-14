@@ -331,6 +331,7 @@ impl App {
             allow_downscale: self.settings.allow_downscale,
             unrestricted: self.settings.unrestricted,
             keep_closest: self.settings.keep_closest,
+            crunch_audio: self.settings.crunch_audio,
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -827,6 +828,8 @@ impl App {
             .on_hover_text("When the bitrate would be too low for the source resolution, step down (e.g. 1080p60 → 720p30) for a cleaner picture");
         ui.checkbox(&mut self.settings.unrestricted, "Lift all limits")
             .on_hover_text("Keep lowering resolution, frame rate, bitrate and audio quality until the size fits. Can look very rough; only fails when the size is truly impossible.");
+        ui.checkbox(&mut self.settings.crunch_audio, "Crunch audio")
+            .on_hover_text("Squeeze each audio track to ~10 kbit/s mono 16 kHz so the video gets the bits. Sounds thin and muffled.");
         ui.checkbox(&mut self.settings.keep_closest, "Keep closest result if over target")
             .on_hover_text("If the size can't be met, keep the smallest file produced (it will be over the target) instead of deleting it");
         ui.checkbox(&mut self.settings.drop_duplicates, "Drop repeated frames")
@@ -850,6 +853,7 @@ impl App {
                 &self.kept_audio(),
                 self.settings.allow_downscale,
                 self.settings.unrestricted,
+                self.settings.crunch_audio,
                 if self.settings.drop_duplicates { self.unique_fps } else { None },
             )),
             _ => None,
