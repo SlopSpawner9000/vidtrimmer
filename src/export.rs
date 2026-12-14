@@ -65,6 +65,8 @@ pub struct Job {
     pub keep_closest: bool,
     /// Fit-size mode: drop repeated frames.
     pub drop_duplicates: bool,
+    /// Remove chapter markers from the exported file (all modes).
+    pub strip_markers: bool,
     /// Boxes, blurs and crop over the whole export.
     pub effects: Effects,
 }
@@ -389,11 +391,15 @@ fn concat_list(dir: &TempDir, name: &str, files: &[(PathBuf, f64)]) -> Result<Pa
     Ok(path)
 }
 
-fn container_args(out: &Path) -> Vec<String> {
-    match src_ext(out).as_str() {
+fn container_args(out: &Path, strip_markers: bool) -> Vec<String> {
+    let mut v = match src_ext(out).as_str() {
         "mp4" | "mov" | "m4v" => vec![s("-movflags"), s("+faststart")],
         _ => vec![],
+    };
+    if strip_markers {
+        v.extend([s("-map_chapters"), s("-1")]);
     }
+    v
 }
 
 /// Appears in the error of an export whose (imperfect) output file was kept.
@@ -481,7 +487,7 @@ fn fast(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Resu
         ];
         maps(&mut args);
         args.extend([s("-c"), s("copy"), s("-avoid_negative_ts"), s("make_zero")]);
-        args.extend(container_args(&job.output));
+        args.extend(container_args(&job.output, job.strip_markers));
         args.push(p(&job.output));
         return r.ffmpeg("copying", &args, total, total);
     }
@@ -512,7 +518,7 @@ fn fast(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Resu
     let list_path = tmp.file("parts.txt");
     std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
     let mut args = vec![s("-f"), s("concat"), s("-safe"), s("0"), s("-i"), p(&list_path), s("-map"), s("0"), s("-c"), s("copy")];
-    args.extend(container_args(&job.output));
+    args.extend(container_args(&job.output, job.strip_markers));
     args.push(p(&job.output));
     r.total_weight += total * 0.2;
     r.ffmpeg("joining", &args, total, total * 0.2)
@@ -625,7 +631,7 @@ fn smart(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> Res
         // avc3/hev1 keeps them in-band so players switch cleanly
         args.extend([s("-tag:v"), s(tag)]);
     }
-    args.extend(container_args(&job.output));
+    args.extend(container_args(&job.output, job.strip_markers));
     args.push(p(&job.output));
     r.ffmpeg("joining", &args, total, total * 0.2)
 }
@@ -696,7 +702,7 @@ fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), Stri
         args.extend([s("-map"), format!("[a{j}]")]);
         args.extend(audio_stream_args(info, k, j, &out_ext));
     }
-    args.extend(container_args(&job.output));
+    args.extend(container_args(&job.output, job.strip_markers));
     args.push(p(&job.output));
     r.ffmpeg("encoding", &args, total, total)
 }
@@ -976,6 +982,9 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
         if pass == 1 {
             args.extend([s("-f"), s("null"), s("-")]);
         } else {
+            if job.strip_markers {
+                args.extend([s("-map_chapters"), s("-1")]);
+            }
             args.extend([s("-movflags"), s("+faststart"), out.to_string()]);
         }
         args

@@ -37,7 +37,7 @@ const USAGE: &str = "\
 usage:
   vidtrimmer [FILE...]                  open the editor (several files are stitched together)
   vidtrimmer --export FILE [FILE2...] --sections A-B[,C-D...] [--mode fast|smart|accurate|fit]
-             [--target-mb N] [--no-downscale] [--keep-duplicates] [--unrestricted] [--crunch-audio]
+             [--target-mb N] [--no-downscale] [--keep-duplicates] [--unrestricted] [--crunch-audio] [--strip-markers]
              [--audio all|none|1,2...] [--out PATH]
              [--box X,Y,W,H[,RRGGBB]]... [--blur X,Y,W,H[,STRENGTH]]... [--crop X,Y,W,H]
              [--no-align]
@@ -119,6 +119,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
     let mut keep_duplicates = false;
     let mut unrestricted = false;
     let mut crunch_audio = false;
+    let mut strip_markers = false;
     let mut effects = effects::Effects::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -135,6 +136,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
             "--keep-duplicates" => keep_duplicates = true,
             "--unrestricted" => unrestricted = true,
             "--crunch-audio" => crunch_audio = true,
+            "--strip-markers" => strip_markers = true,
             "--box" | "--blur" | "--crop" => {
                 let v = it.next().ok_or_else(|| format!("{a} needs X,Y,W,H"))?;
                 let (rect, extra) = parse_rect(v)?;
@@ -228,6 +230,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
         allow_downscale: settings.allow_downscale && !no_downscale,
         unrestricted: settings.unrestricted || unrestricted,
         keep_closest: settings.keep_closest,
+        strip_markers: settings.strip_markers || strip_markers,
         crunch_audio: settings.crunch_audio || crunch_audio,
         drop_duplicates: settings.drop_duplicates && !keep_duplicates,
         effects,

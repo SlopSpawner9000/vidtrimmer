@@ -332,6 +332,7 @@ impl App {
             unrestricted: self.settings.unrestricted,
             keep_closest: self.settings.keep_closest,
             crunch_audio: self.settings.crunch_audio,
+            strip_markers: self.settings.strip_markers,
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -943,6 +944,8 @@ impl App {
             ui.label("Filename suffix");
             ui.add(egui::TextEdit::singleline(&mut self.settings.suffix).desired_width(80.0));
         });
+        ui.checkbox(&mut self.settings.strip_markers, "Strip chapter markers from output")
+            .on_hover_text("Remove chapter markers from the exported file (all cut modes)");
         ui.checkbox(&mut self.settings.copy_to_clipboard, "Copy file to clipboard after export");
 
         ui.add_space(8.0);

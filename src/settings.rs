@@ -60,6 +60,8 @@ pub struct Settings {
     pub keep_closest: bool,
     /// Fit-size mode: drop repeated frames (variable frame rate output).
     pub drop_duplicates: bool,
+    /// Remove chapter markers from exported files.
+    pub strip_markers: bool,
     /// Opening / dropping more files adds them to one stitched timeline.
     pub stitch_clips: bool,
     /// Line up overlapping clips automatically (else back to back).
@@ -83,6 +85,7 @@ impl Default for Settings {
             crunch_audio: false,
             keep_closest: true,
             drop_duplicates: true,
+            strip_markers: false,
             stitch_clips: false,
             auto_align: true,
             hwdec: true,
