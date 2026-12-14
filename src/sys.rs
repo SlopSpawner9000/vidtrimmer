@@ -37,6 +37,35 @@ pub fn fix_path_env() {
     }
 }
 
+/// Make a copy of ffmpeg/ffprobe shipped next to the executable win over the system ones, then
+/// verify both tools run. Returns a human-readable problem description (with an install hint)
+/// when something is missing. Call once at startup, before any threads are spawned.
+pub fn check_tools() -> Result<(), String> {
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        let mut paths = vec![dir];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            // SAFETY: called at the very start of main, before any other thread exists.
+            unsafe { std::env::set_var("PATH", joined) };
+        }
+    }
+    let missing: Vec<&str> = ["ffmpeg", "ffprobe"]
+        .into_iter()
+        .filter(|t| command(t).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let hint = if cfg!(windows) {
+        "Install it with:  winget install Gyan.FFmpeg\nor put ffmpeg.exe and ffprobe.exe next to vidtrimmer.exe."
+    } else if cfg!(target_os = "macos") {
+        "Install it with:  brew install ffmpeg"
+    } else {
+        "Install ffmpeg with your package manager, e.g.\n  pacman -S ffmpeg  |  apt install ffmpeg  |  dnf install ffmpeg"
+    };
+    Err(format!("vidtrimmer needs {} but could not find it on PATH.\n\n{hint}", missing.join(" and ")))
+}
+
 /// On Windows a GUI-subsystem exe has no console; reattach to the parent's so `--export`
 /// and `--help` output shows up when run from a terminal.
 pub fn attach_parent_console() {

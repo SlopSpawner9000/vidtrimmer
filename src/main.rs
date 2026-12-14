@@ -70,6 +70,15 @@ fn main() {
             }
         });
     }
+    if let Err(msg) = sys::check_tools() {
+        eprintln!("{msg}");
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("vidtrimmer: missing dependency")
+            .set_description(msg)
+            .show();
+        std::process::exit(1);
+    }
     let files: Vec<PathBuf> = args.into_iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
 
     let options = eframe::NativeOptions {
