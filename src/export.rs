@@ -392,10 +392,14 @@ fn container_args(out: &Path) -> Vec<String> {
     }
 }
 
+/// Appears in the error of an export whose (imperfect) output file was kept.
+const KEPT_MARK: &str = "closest result kept";
+
 /// Run the export on the current thread (call from a worker thread).
 pub fn run(mut job: Job, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
     let res = run_inner(&mut job, &tx, &cancel);
-    if res.is_err() {
+    // a fit-size export that missed its target keeps its closest attempt
+    if res.as_ref().is_err_and(|e| !e.contains(KEPT_MARK)) {
         let _ = std::fs::remove_file(&job.output);
     }
     let _ = tx.send(Msg::Done(res.map(|_| job.output.clone())));
@@ -780,6 +784,7 @@ fn capped_fps(src: f64, cap: f64) -> f64 {
     }
 }
 
+#[cfg(test)]
 pub fn plan_fit(
     info: &MediaInfo,
     duration: f64,
@@ -929,7 +934,7 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
     }
     let passlog = p(&tmp.file("x264"));
 
-    let build = |plan: &FitPlan, pass: u8| -> Vec<String> {
+    let build_to = |plan: &FitPlan, pass: u8, out: &str| -> Vec<String> {
         let mut args = inputs.clone();
         args.extend([s("-filter_complex"), graph.clone()]);
         if has_v {
@@ -956,10 +961,11 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
         if pass == 1 {
             args.extend([s("-f"), s("null"), s("-")]);
         } else {
-            args.extend([s("-movflags"), s("+faststart"), p(&job.output)]);
+            args.extend([s("-movflags"), s("+faststart"), out.to_string()]);
         }
         args
     };
+    let build = |plan: &FitPlan, pass: u8| build_to(plan, pass, &p(&job.output));
 
     if has_v {
         r.ffmpeg("analysing (pass 1/2)", &build(&plan, 1), total, total * 0.8)?;
@@ -980,14 +986,26 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
         let ratio = job.target_bytes as f64 / size as f64;
         plan.video_kbps = ((plan.video_kbps as f64) * ratio * 0.97).floor().max(floor) as u32;
         r.total_weight += total * 1.2;
-        r.ffmpeg(&format!("re-encoding smaller (try {attempt})"), &build(&plan, 2), total, total * 1.2)?;
+        // encode to a side file so a failed or worse retry can't lose the best result so far
+        let side = tmp.file("retry.mp4");
+        let res = r.ffmpeg(&format!("re-encoding smaller (try {attempt})"), &build_to(&plan, 2, &p(&side)), total, total * 1.2);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return res;
+        }
+        let new_size = std::fs::metadata(&side).map(|m| m.len()).unwrap_or(u64::MAX);
+        if res.is_ok() && new_size < size {
+            std::fs::copy(&side, &job.output).map_err(|e| format!("could not store the result: {e}"))?;
+        } else {
+            break;
+        }
     }
     let size = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
     if size > job.target_bytes {
         return Err(format!(
-            "could not get under {:.1} MB (got {:.2} MB); try a larger target or shorter sections",
+            "could not get under {:.1} MB; {KEPT_MARK}: {:.2} MB at {}",
             job.target_bytes as f64 / 1e6,
-            size as f64 / 1e6
+            size as f64 / 1e6,
+            job.output.display()
         ));
     }
     Ok(())
