@@ -118,6 +118,18 @@ impl Sections {
         true
     }
 
+    /// Replace all sections with one covering the whole timeline (undoable).
+    pub fn select_all(&mut self, duration: f64) -> bool {
+        if duration < MIN_LEN {
+            return false;
+        }
+        self.checkpoint();
+        self.pending_in = None;
+        self.list = vec![Section { start: 0.0, end: duration }];
+        self.selected = Some(0);
+        true
+    }
+
     /// Insert and merge with anything overlapping or touching.
     fn insert(&mut self, mut new: Section) {
         let mut kept = Vec::with_capacity(self.list.len() + 1);
@@ -196,5 +208,17 @@ mod tests {
         s.mark_in(4.0);
         assert!(s.mark_out(2.0));
         assert_eq!(s.list(), &[Section { start: 2.0, end: 4.0 }]);
+    }
+
+    #[test]
+    fn select_all_replaces_and_undoes() {
+        let mut s = Sections::default();
+        s.mark_in(1.0);
+        assert!(s.mark_out(3.0));
+        assert!(s.select_all(10.0));
+        assert_eq!(s.list(), &[Section { start: 0.0, end: 10.0 }]);
+        assert!(s.undo());
+        assert_eq!(s.list(), &[Section { start: 1.0, end: 3.0 }]);
+        assert!(!s.select_all(0.0));
     }
 }

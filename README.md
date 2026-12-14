@@ -33,6 +33,7 @@ On startup vidtrimmer checks for `ffmpeg` and `ffprobe` (next to the executable,
 | Left / Right | seek 1 s (Shift: 5 s) |
 | , / . | step one frame |
 | Home / End | jump to start / end |
+| Ctrl+A | mark the whole timeline as one section |
 | Del | remove selected section |
 | E | export |
 | Ctrl+O | open file |

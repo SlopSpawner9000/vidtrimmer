@@ -372,6 +372,13 @@ impl App {
             }
             return;
         }
+        if cmd && pressed(Key::A) {
+            let d = self.duration();
+            if self.sections.select_all(d) {
+                self.set_status(format!("whole timeline marked ({})", fmt_time(d)), Color32::GRAY);
+            }
+            return;
+        }
         if cmd {
             return;
         }
