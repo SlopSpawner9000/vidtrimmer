@@ -54,6 +54,8 @@ pub struct Settings {
     pub allow_downscale: bool,
     /// Fit-size mode: lift all limits (resolution, frame rate, bitrate, audio) to reach the size.
     pub unrestricted: bool,
+    /// Fit-size mode: when the target can't be met, keep the closest result instead of deleting it.
+    pub keep_closest: bool,
     /// Fit-size mode: drop repeated frames (variable frame rate output).
     pub drop_duplicates: bool,
     /// Opening / dropping more files adds them to one stitched timeline.
@@ -76,6 +78,7 @@ impl Default for Settings {
             target_mb: 10.0,
             allow_downscale: true,
             unrestricted: false,
+            keep_closest: true,
             drop_duplicates: true,
             stitch_clips: false,
             auto_align: true,

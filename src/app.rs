@@ -330,6 +330,7 @@ impl App {
             target_bytes: (self.settings.target_mb * 1e6) as u64,
             allow_downscale: self.settings.allow_downscale,
             unrestricted: self.settings.unrestricted,
+            keep_closest: self.settings.keep_closest,
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -826,6 +827,8 @@ impl App {
             .on_hover_text("When the bitrate would be too low for the source resolution, step down (e.g. 1080p60 → 720p30) for a cleaner picture");
         ui.checkbox(&mut self.settings.unrestricted, "Lift all limits")
             .on_hover_text("Keep lowering resolution, frame rate, bitrate and audio quality until the size fits. Can look very rough; only fails when the size is truly impossible.");
+        ui.checkbox(&mut self.settings.keep_closest, "Keep closest result if over target")
+            .on_hover_text("If the size can't be met, keep the smallest file produced (it will be over the target) instead of deleting it");
         ui.checkbox(&mut self.settings.drop_duplicates, "Drop repeated frames")
             .on_hover_text("Games that render below the recording frame rate leave runs of identical frames. Dropping them (variable frame rate output) puts the bitrate into the frames that change.");
         if let Some(info) = &self.info

@@ -225,6 +225,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
         target_bytes: (target_mb.unwrap_or(settings.target_mb) * 1e6) as u64,
         allow_downscale: settings.allow_downscale && !no_downscale,
         unrestricted: settings.unrestricted || unrestricted,
+        keep_closest: settings.keep_closest,
         drop_duplicates: settings.drop_duplicates && !keep_duplicates,
         effects,
     };

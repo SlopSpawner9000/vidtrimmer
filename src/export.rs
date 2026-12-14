@@ -59,6 +59,8 @@ pub struct Job {
     pub allow_downscale: bool,
     /// Fit-size mode: lift all quality floors (resolution, frame rate, bitrate, audio) to hit the size.
     pub unrestricted: bool,
+    /// Fit-size mode: keep the closest result when the target can't be met.
+    pub keep_closest: bool,
     /// Fit-size mode: drop repeated frames.
     pub drop_duplicates: bool,
     /// Boxes, blurs and crop over the whole export.
@@ -399,7 +401,7 @@ const KEPT_MARK: &str = "closest result kept";
 pub fn run(mut job: Job, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
     let res = run_inner(&mut job, &tx, &cancel);
     // a fit-size export that missed its target keeps its closest attempt
-    if res.as_ref().is_err_and(|e| !e.contains(KEPT_MARK)) {
+    if res.as_ref().is_err_and(|e| !(job.keep_closest && e.contains(KEPT_MARK))) {
         let _ = std::fs::remove_file(&job.output);
     }
     let _ = tx.send(Msg::Done(res.map(|_| job.output.clone())));
@@ -1002,10 +1004,13 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
     let size = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
     if size > job.target_bytes {
         return Err(format!(
-            "could not get under {:.1} MB; {KEPT_MARK}: {:.2} MB at {}",
+            "could not get under {:.1} MB; {}",
             job.target_bytes as f64 / 1e6,
-            size as f64 / 1e6,
-            job.output.display()
+            if job.keep_closest {
+                format!("{KEPT_MARK}: {:.2} MB at {}", size as f64 / 1e6, job.output.display())
+            } else {
+                format!("closest attempt was {:.2} MB and was discarded", size as f64 / 1e6)
+            }
         ));
     }
     Ok(())
