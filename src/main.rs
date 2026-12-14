@@ -37,7 +37,7 @@ const USAGE: &str = "\
 usage:
   vidtrimmer [FILE...]                  open the editor (several files are stitched together)
   vidtrimmer --export FILE [FILE2...] --sections A-B[,C-D...] [--mode fast|smart|accurate|fit]
-             [--target-mb N] [--no-downscale] [--keep-duplicates]
+             [--target-mb N] [--no-downscale] [--keep-duplicates] [--unrestricted]
              [--audio all|none|1,2...] [--out PATH]
              [--box X,Y,W,H[,RRGGBB]]... [--blur X,Y,W,H[,STRENGTH]]... [--crop X,Y,W,H]
              [--no-align]
@@ -117,6 +117,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
     let mut target_mb = None;
     let mut no_downscale = false;
     let mut keep_duplicates = false;
+    let mut unrestricted = false;
     let mut effects = effects::Effects::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -131,6 +132,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
             }
             "--no-downscale" => no_downscale = true,
             "--keep-duplicates" => keep_duplicates = true,
+            "--unrestricted" => unrestricted = true,
             "--box" | "--blur" | "--crop" => {
                 let v = it.next().ok_or_else(|| format!("{a} needs X,Y,W,H"))?;
                 let (rect, extra) = parse_rect(v)?;
@@ -222,6 +224,7 @@ fn cli_export(args: &[String]) -> Result<PathBuf, String> {
         audio_tracks,
         target_bytes: (target_mb.unwrap_or(settings.target_mb) * 1e6) as u64,
         allow_downscale: settings.allow_downscale && !no_downscale,
+        unrestricted: settings.unrestricted || unrestricted,
         drop_duplicates: settings.drop_duplicates && !keep_duplicates,
         effects,
     };

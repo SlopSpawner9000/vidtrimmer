@@ -329,6 +329,7 @@ impl App {
             audio_tracks: self.kept_audio(),
             target_bytes: (self.settings.target_mb * 1e6) as u64,
             allow_downscale: self.settings.allow_downscale,
+            unrestricted: self.settings.unrestricted,
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -823,6 +824,8 @@ impl App {
         });
         ui.checkbox(&mut self.settings.allow_downscale, "Lower resolution / frame rate if needed")
             .on_hover_text("When the bitrate would be too low for the source resolution, step down (e.g. 1080p60 → 720p30) for a cleaner picture");
+        ui.checkbox(&mut self.settings.unrestricted, "Lift all limits")
+            .on_hover_text("Keep lowering resolution, frame rate, bitrate and audio quality until the size fits. Can look very rough; only fails when the size is truly impossible.");
         ui.checkbox(&mut self.settings.drop_duplicates, "Drop repeated frames")
             .on_hover_text("Games that render below the recording frame rate leave runs of identical frames. Dropping them (variable frame rate output) puts the bitrate into the frames that change.");
         if let Some(info) = &self.info
@@ -837,12 +840,13 @@ impl App {
         }
         // live preview of what the export will do
         let plan = match &self.info {
-            Some(info) if !self.sections.is_empty() => Some(export::plan_fit(
+            Some(info) if !self.sections.is_empty() => Some(export::plan_fit_ex(
                 &export::info_after_effects(info, &self.effects),
                 self.sections.total_len(),
                 (self.settings.target_mb * 1e6) as u64,
                 &self.kept_audio(),
                 self.settings.allow_downscale,
+                self.settings.unrestricted,
                 if self.settings.drop_duplicates { self.unique_fps } else { None },
             )),
             _ => None,

@@ -57,6 +57,8 @@ pub struct Job {
     pub target_bytes: u64,
     /// Fit-size mode: allow lowering resolution / frame rate.
     pub allow_downscale: bool,
+    /// Fit-size mode: lift all quality floors (resolution, frame rate, bitrate, audio) to hit the size.
+    pub unrestricted: bool,
     /// Fit-size mode: drop repeated frames.
     pub drop_duplicates: bool,
     /// Boxes, blurs and crop over the whole export.
@@ -699,6 +701,8 @@ fn accurate(job: &Job, tx: &Sender<Msg>, cancel: &AtomicBool) -> Result<(), Stri
 const MIN_BPP: f64 = 0.04;
 /// Lowest video bitrate (kbit/s) we're willing to produce.
 const MIN_VIDEO_KBPS: f64 = 60.0;
+/// Floor when restrictions are lifted.
+const MIN_VIDEO_KBPS_UNRESTRICTED: f64 = 4.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FitPlan {
@@ -753,9 +757,10 @@ fn usable_bits(target_bytes: u64) -> f64 {
 }
 
 /// AAC bitrate for one track given the overall budget (kbit/s).
-fn audio_kbps_for(total_kbps: f64, channels: u32) -> u32 {
+fn audio_kbps_for(total_kbps: f64, channels: u32, unrestricted: bool) -> u32 {
     let stereo = channels != 1;
     match total_kbps {
+        t if unrestricted && t < 100.0 => if stereo { 24 } else { 16 },
         t if t >= 2000.0 => if stereo { 160 } else { 96 },
         t if t >= 1000.0 => if stereo { 128 } else { 80 },
         t if t >= 500.0 => if stereo { 96 } else { 64 },
@@ -781,6 +786,20 @@ pub fn plan_fit(
     target_bytes: u64,
     audio_tracks: &[usize],
     allow_downscale: bool,
+    unique_fps: Option<f64>,
+) -> Result<FitPlan, String> {
+    plan_fit_ex(info, duration, target_bytes, audio_tracks, allow_downscale, false, unique_fps)
+}
+
+/// `unrestricted`: keep stepping resolution / frame rate / bitrate / audio down as far as needed
+/// (ignores `allow_downscale`); only fails when even the floor can't fit.
+pub fn plan_fit_ex(
+    info: &MediaInfo,
+    duration: f64,
+    target_bytes: u64,
+    audio_tracks: &[usize],
+    allow_downscale: bool,
+    unrestricted: bool,
     // Some(unique fps) to drop repeated frames, None to keep every frame
     unique_fps: Option<f64>,
 ) -> Result<FitPlan, String> {
@@ -790,7 +809,7 @@ pub fn plan_fit(
     let total_kbps = usable_bits(target_bytes) / duration / 1000.0;
     let audio_kbps: Vec<u32> = audio_tracks
         .iter()
-        .map(|&k| audio_kbps_for(total_kbps, info.audio.get(k).map(|a| a.channels).unwrap_or(2)))
+        .map(|&k| audio_kbps_for(total_kbps, info.audio.get(k).map(|a| a.channels).unwrap_or(2), unrestricted))
         .collect();
     let audio_sum: f64 = audio_kbps.iter().map(|&a| a as f64).sum();
 
@@ -812,8 +831,9 @@ pub fn plan_fit(
         });
     }
     let mut video_kbps = total_kbps - audio_sum;
-    if video_kbps < MIN_VIDEO_KBPS {
-        return Err(too_small(duration, audio_sum + MIN_VIDEO_KBPS, target_bytes));
+    let floor = if unrestricted { MIN_VIDEO_KBPS_UNRESTRICTED } else { MIN_VIDEO_KBPS };
+    if video_kbps < floor {
+        return Err(too_small(duration, audio_sum + floor, target_bytes));
     }
     // re-encoding above the source bitrate only makes a bigger file, not a better one
     let capped = info.video_kbps > 0.0 && video_kbps > info.video_kbps;
@@ -830,10 +850,13 @@ pub fn plan_fit(
         _ => out_fps,
     };
     // (max height, max fps), best quality first
-    let ladder: [(u32, f64); 8] =
-        [(sh, sfps), (sh, 30.0), (720, 60.0), (720, 30.0), (540, 30.0), (480, 30.0), (360, 30.0), (240, 30.0)];
+    let mut ladder: Vec<(u32, f64)> =
+        vec![(sh, sfps), (sh, 30.0), (720, 60.0), (720, 30.0), (540, 30.0), (480, 30.0), (360, 30.0), (240, 30.0)];
+    if unrestricted {
+        ladder.extend([(240, 15.0), (180, 15.0), (144, 15.0), (144, 10.0), (108, 10.0), (96, 8.0), (72, 5.0), (48, 2.0)]);
+    }
     let mut choice = (sh, sfps);
-    if allow_downscale {
+    if allow_downscale || unrestricted {
         let mut last = choice;
         for &(hcap, fcap) in &ladder {
             let h = hcap.min(sh);
@@ -880,7 +903,7 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
     let total = job.total();
     let unique = if job.drop_duplicates { job.unique_fps() } else { None };
     let plan_info = info_after_effects(info, &job.effects);
-    let mut plan = plan_fit(&plan_info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale, unique)?;
+    let mut plan = plan_fit_ex(&plan_info, total, job.target_bytes, &job.audio_tracks, job.allow_downscale, job.unrestricted, unique)?;
     let _ = tx.send(Msg::Progress { frac: 0.0, stage: format!("plan: {}", plan.describe()) });
     let has_v = info.has_video();
     // pass 1 is cheaper than pass 2; a retry adds another pass 2
@@ -947,13 +970,15 @@ fn fit_size(job: &Job, tmp: &TempDir, tx: &Sender<Msg>, cancel: &AtomicBool) -> 
     }
 
     // two-pass usually lands within ~1-2%; if it overshot, shrink the video bitrate and redo pass 2
-    for attempt in 1..=2 {
+    let (attempts, floor) =
+        if job.unrestricted { (4, MIN_VIDEO_KBPS_UNRESTRICTED) } else { (2, MIN_VIDEO_KBPS) };
+    for attempt in 1..=attempts {
         let size = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
         if size <= job.target_bytes || !has_v {
             break;
         }
         let ratio = job.target_bytes as f64 / size as f64;
-        plan.video_kbps = ((plan.video_kbps as f64) * ratio * 0.97).floor().max(MIN_VIDEO_KBPS) as u32;
+        plan.video_kbps = ((plan.video_kbps as f64) * ratio * 0.97).floor().max(floor) as u32;
         r.total_weight += total * 1.2;
         r.ffmpeg(&format!("re-encoding smaller (try {attempt})"), &build(&plan, 2), total, total * 1.2)?;
     }
@@ -1007,6 +1032,18 @@ mod tests {
     fn no_downscale_keeps_source() {
         let p = plan_fit(&gsr(), 60.0, 10_000_000, &[0], false, None).unwrap();
         assert_eq!((p.width, p.height, p.fps), (1920, 1080, 60.0));
+    }
+
+    #[test]
+    fn unrestricted_steps_down_further() {
+        // 60s into 0.3 MB: the normal plan refuses, unrestricted finds something
+        assert!(plan_fit(&gsr(), 60.0, 300_000, &[0], true, None).is_err());
+        let p = plan_fit_ex(&gsr(), 60.0, 300_000, &[0], false, true, None).unwrap();
+        assert!(p.height < 240 && p.fps < 30.0, "{p:?}");
+        let bits = (p.video_kbps + p.audio_kbps.iter().sum::<u32>()) as f64 * 1000.0 * 60.0;
+        assert!(bits <= 300_000.0 * 8.0, "{p:?}");
+        // still impossible when the container overhead alone doesn't fit
+        assert!(plan_fit_ex(&gsr(), 60.0, 50_000, &[0], false, true, None).is_err());
     }
 
     #[test]
